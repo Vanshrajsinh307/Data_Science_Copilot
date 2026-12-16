@@ -815,3 +815,215 @@ def test_generated_answer_returns_none_without_llm() -> None:
     assert (
         generated_answer(frame, result.profile, "anything", modeling=result.modeling, llm=None) is None
     )
+
+
+# ---------------------------------------------------------------------------
+# Offline breadth on neutral synthetic frames: pie/histogram charts, predictions,
+# combined measures, single-row lookups, distinct entities, meta questions
+# ---------------------------------------------------------------------------
+
+def _dispatch_frame() -> pd.DataFrame:
+    rows = [
+        ("A1", "2026-01-05", "north", "won", 10.0, 4.0, True, "Ashford", "Brookton"),
+        ("A2", "2026-01-06", "north", "lost", 12.0, 5.0, False, "Brookton", "Ashford"),
+        ("A3", "2026-01-07", "south", "draw", 9.0, 3.0, True, "Ashford", "Cedar Falls"),
+        ("A4", "2026-01-08", "south", "won", 14.0, 6.0, True, "Cedar Falls", "Dover"),
+        ("A5", "2026-01-09", "north", "lost", 11.0, 5.0, False, "Dover", "Brookton"),
+        ("A6", "2026-01-10", "south", "draw", 8.0, 2.0, True, "Brookton", "Dover"),
+        ("A7", "2026-01-11", "north", "won", 15.0, 7.0, True, "Cedar Falls", "Ashford"),
+        ("A8", "2026-01-12", "south", "won", None, 4.5, True, "Dover", "Cedar Falls"),
+        ("A9", "2026-01-13", "north", "lost", 13.0, None, False, "Ashford", "Dover"),
+        ("A10", "2026-01-14", "south", "won", 16.0, 8.0, True, "Brookton", "Cedar Falls"),
+        ("A11", "2026-01-15", "north", "lost", 10.5, 4.0, False, "Dover", "Ashford"),
+        ("A12", "2026-01-16", "south", "draw", 12.5, 5.5, True, "Cedar Falls", "Brookton"),
+        ("A13", "2026-01-17", "north", None, None, None, None, "Ashford", "Brookton"),
+        ("A14", "2026-01-18", "south", None, None, None, None, "Dover", "Cedar Falls"),
+    ]
+    return pd.DataFrame(
+        rows,
+        columns=["order", "opened", "region", "outcome", "fee", "cost", "passed", "origin", "destination"],
+    )
+
+
+def _dispatch_bundle():
+    return _generic_bundle("dispatch", _dispatch_frame(), "outcome")
+
+
+def _sales_frame() -> pd.DataFrame:
+    rows = [
+        ("north", 10, 5, 2),
+        ("north", 20, 7, 3),
+        ("south", 5, 30, 1),
+        ("south", 8, 40, 4),
+        ("east", 12, 12, 2),
+        ("east", 15, 18, 3),
+        ("west", 3, 9, 1),
+        ("west", 6, 11, 2),
+    ]
+    return pd.DataFrame(rows, columns=["region", "onlineSales", "storeSales", "units"])
+
+
+def _sales_bundle():
+    return _generic_bundle("sales_ext", _sales_frame(), "units")
+
+
+def test_pie_charts_are_generated_offline_for_groups_targets_and_numeric_columns() -> None:
+    # "draw" is also a class value of the target; as a chart verb it must not turn
+    # a group row count into a target cross-tab.
+    group = _ask(_dispatch_bundle(), "draw a pie chart showing share of rows by region")
+    assert group.kind == "group"
+    assert group.answer.startswith("Rows by `region`")
+    assert group.table and set(group.table[0]) == {"region", "rows", "share (%)"}
+    assert len(group.charts) == 1 and group.charts[0].startswith(b"\x89PNG")
+
+    target = _ask(_dispatch_bundle(), "show outcome distribution as a pie chart")
+    assert target.kind == "target"
+    assert target.table and len(target.table) == 3
+    assert len(target.charts) == 1 and target.charts[0].startswith(b"\x89PNG")
+
+    numeric = _ask(_dispatch_bundle(), "pie chart of fee")
+    assert numeric.kind == "stat"
+    assert "needs categorical values" in numeric.answer
+    assert len(numeric.charts) == 1 and numeric.charts[0].startswith(b"\x89PNG")
+
+
+def test_grouped_and_filtered_histograms_are_generated_offline() -> None:
+    grouped = _ask(_dispatch_bundle(), "histogram of fee by region")
+    assert grouped.kind == "group"
+    assert "Distribution of `fee` by `region`" in grouped.answer
+    assert grouped.table and {"region", "rows", "mean", "median"} <= set(grouped.table[0])
+    assert len(grouped.charts) == 1 and grouped.charts[0].startswith(b"\x89PNG")
+
+    filtered = _ask(_dispatch_bundle(), "show a histogram of fee for north")
+    assert filtered.kind == "filter"
+    assert filtered.rows_matched == 6 and "7 rows match" in filtered.answer
+    assert "where `region` = 'north'" in filtered.answer
+    assert filtered.note and "Filter applied" in filtered.note
+    assert len(filtered.charts) == 1 and filtered.charts[0].startswith(b"\x89PNG")
+
+
+def test_single_row_lookup_compare_least_common_and_distinct_entities() -> None:
+    row = _ask(_dispatch_bundle(), "which row has the highest fee?")
+    assert row.kind == "list" and row.table and len(row.table) == 1
+    assert row.table[0]["fee"] == 16.0
+    assert "highest `fee`" in row.answer
+
+    value = _ask(_dispatch_bundle(), "what is the highest fee?")
+    assert value.kind == "stat" and "16.000" in value.answer
+
+    compared = _ask(_dispatch_bundle(), "compare fee and cost")
+    assert compared.kind == "stat"
+    assert compared.table and [r["metric"] for r in compared.table][:3] == ["rows", "mean", "median"]
+    assert "`fee`" in compared.answer and "`cost`" in compared.answer
+
+    least = _ask(_dispatch_bundle(), "least common outcome")
+    assert least.kind == "stat" and "Least common: **draw**" in least.answer
+
+    cities = _ask(_dispatch_bundle(), "how many unique cities?")
+    assert cities.kind == "overview"
+    assert "`origin`" in cities.answer and "`destination`" in cities.answer
+    assert "**4**" in cities.answer
+
+    rows = _ask(_dispatch_bundle(), "how many rows are there?")
+    assert rows.kind == "overview" and "**14**" in rows.answer
+
+    by_region = _ask(_dispatch_bundle(), "how many rows in each region?")
+    assert by_region.kind == "group" and "Rows by `region`" in by_region.answer
+
+
+def test_combined_measure_statistics_and_top_grouping() -> None:
+    combined = _ask(_sales_bundle(), "average number of sales per row")
+    assert combined.kind == "stat"
+    assert "`onlineSales` + `storeSales`" in combined.answer and "26.375" in combined.answer
+
+    total = _ask(_sales_bundle(), "total sales")
+    assert total.kind == "stat" and "211.00" in total.answer
+
+    compared = _ask(_sales_bundle(), "compare online sales and store sales")
+    assert compared.kind == "stat"
+    assert compared.table and "onlineSales" in compared.table[0] and "storeSales" in compared.table[0]
+
+    row = _ask(_sales_bundle(), "which row has the highest total sales?")
+    assert row.kind == "list" and row.table and len(row.table) == 1
+    assert row.table[0]["region"] == "south"
+    assert "48.000" in row.answer
+
+    grouped = _ask(_sales_bundle(), "top 2 regions by sales")
+    assert grouped.kind == "group"
+    assert "Sum `onlineSales + storeSales` by `region`" in grouped.answer
+    assert grouped.table and grouped.table[0]["region"] == "south"
+    assert grouped.table[0]["rows"] == 2
+
+    average = _ask(_sales_bundle(), "top 2 regions by average sales")
+    assert average.kind == "group" and "Average `onlineSales + storeSales`" in average.answer
+
+    rows = _ask(_sales_bundle(), "top 2 rows by onlineSales")
+    assert rows.kind == "list" and rows.table and len(rows.table) == 2
+
+
+def test_missing_future_date_target_and_summary_questions() -> None:
+    missing = _ask(_dispatch_bundle(), "show rows with missing fee")
+    assert missing.kind == "list" and missing.rows_matched == 3
+    assert "missing values in `fee`" in missing.answer
+
+    future = _ask(_dispatch_bundle(), "show future rows")
+    assert future.kind == "list" and future.rows_matched == 2
+    assert "`outcome` is blank" in future.answer
+
+    dates = _ask(_dispatch_bundle(), "what is the date range?")
+    assert dates.kind == "stat" and dates.table
+    assert "2026-01-05" in dates.answer and "2026-01-18" in dates.answer
+
+    target = _ask(_dispatch_bundle(), "what is the target?")
+    assert target.kind == "overview"
+    assert "`outcome`" in target.answer and "classification" in target.answer
+
+    summary = _ask(_dispatch_bundle(), "summarize the dataset")
+    assert summary.kind == "overview" and "**14**" in summary.answer
+
+
+def test_offline_predictions_classification_regression_whatif_and_fuzzy_names() -> None:
+    simple = _ask(_dispatch_bundle(), "predict outcome for Ashford vs Cedar Falls")
+    assert simple.source == "rules" and simple.kind == "prediction"
+    assert "Predicted `outcome`" in simple.answer
+    assert simple.table and len(simple.table) == 1
+    assert simple.table[0]["prediction"] in {"won", "lost", "draw"}
+    assert simple.note and "Random Forest" in simple.note
+
+    fuzzy = _ask(_dispatch_bundle(), "predict outcome for Cedar Falls City vs Brookton")
+    assert fuzzy.kind == "prediction" and fuzzy.table
+    assert fuzzy.table[0]["origin"] == "Cedar Falls"
+    assert fuzzy.table[0]["destination"] == "Brookton"
+
+    what_if = _ask(_dispatch_bundle(), "what if cost is 25 for Ashford vs Brookton")
+    assert what_if.kind == "prediction" and what_if.table
+    assert what_if.table[0]["cost"] == 25.0
+    assert what_if.note and "Request values" in what_if.note
+
+    regression = _ask(_dispatch_bundle(), "predict fee for Ashford vs Brookton")
+    assert regression.kind == "prediction" and "Predicted `fee`" in regression.answer
+    assert regression.table and isinstance(regression.table[0]["prediction"], (int, float))
+
+    all_future = _ask(_dispatch_bundle(), "predict all future outcomes")
+    assert all_future.kind == "prediction" and all_future.rows_matched == 2
+
+    one_future = _ask(_dispatch_bundle(), "predict outcome for an upcoming row")
+    assert one_future.kind == "prediction" and one_future.rows_matched == 1
+    assert one_future.note and "next unresolved row" in one_future.note
+
+
+def test_flag_questions_about_existing_predictions_are_not_routed_to_prediction() -> None:
+    flag = _ask(_dispatch_bundle(), "prediction accuracy by region")
+    assert flag.kind == "group" and "`passed`" in flag.answer and "rate (%)" in flag.table[0]
+
+    wrong = _ask(_dispatch_bundle(), "show incorrect predictions")
+    assert wrong.kind == "list" and wrong.rows_matched == 4
+
+
+def test_example_questions_prefer_low_cardinality_groups() -> None:
+    frame, result = _dispatch_bundle()
+    examples = example_questions(result.profile, result.task)
+    assert 2 <= len(examples) <= 4
+    joined = " ".join(examples)
+    assert "opened" not in joined and "order" not in joined
+    assert any(col in joined for col in ("region", "origin", "destination", "passed"))

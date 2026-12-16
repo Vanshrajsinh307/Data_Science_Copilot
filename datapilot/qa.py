@@ -39,8 +39,23 @@ from .task import TaskSpec
 _HELP_KIND = "help"
 _CHART_WORDS = (
     r"\b(plot|plots|chart|charts|graph|graphs|visuali[sz]e|visuali[sz]ation|histogram|hist|"
-    r"distribution|distributions|scatter|barplot|bar plot|pie chart|line chart|heatmap|draw)\b"
+    r"distribution|distributions|scatter|barplot|bar plot|pie chart|pie|line chart|donut chart|"
+    r"doughnut chart|heatmap)\b"
+    r"|\bdraw\s+(?:me\s+)?(?:a|an|the)?\s*(?:chart|plot|graph|histogram|bar|pie|line|scatter|box|donut|doughnut)\b"
 )
+_FLAG_RATE_WORDS = r"\b(rate|rates|share|percentage|percent|proportion|accuracy)\b"
+_FLAG_WORDS = (
+    r"\b(accuracy|accurate|correct|correctly|incorrect|incorrectly|wrong|right|"
+    r"pass(?:ed|es|ing)?|fail(?:ed|s|ing|ure)?|success(?:ful|fully)?|succeeded|passed|missed?|"
+    r"true|false)\b"
+)
+_FLAG_INDICATOR_WORDS = (
+    "accuracy", "accurate", "accurate", "correct", "correctly", "right", "pass", "passed",
+    "success", "successful", "succeeded", "valid", "verified", "approved", "positive",
+)
+_FLAG_NEGATIVE_WORDS = r"\b(incorrect|incorrectly|wrong|fail(?:ed|s|ing|ure)?|false|missed?|not correct|isn't correct|aren't correct)\b"
+_FLAG_POSITIVE_WORDS = r"\b(correct|correctly|accurate|accuracy|pass(?:ed|es)?|success(?:ful)?|succeeded|true|right)\b"
+_OUTCOME_WORDS = r"\b(wins?|won|loss(?:es)?|lost|draws?|drawn|ties?|victory|victories|defeats?|outcomes?)\b"
 
 
 @dataclass
@@ -375,7 +390,7 @@ _IMPLICIT_STOP_VALUES = {
     "yes", "no", "true", "false", "none", "null", "nan", "unknown", "na", "other",
 }
 _CHART_WORDS_RE = re.compile(
-    r"\b(plot|plots|chart|charts|graph|graphs|histogram|hist|visuali[sz]e)\b"
+    r"\b(plot|plots|chart|charts|graph|graphs|histogram|hist|visuali[sz]e|pie|donut|doughnut)\b"
     r"|\bdraw\s+(?:me\s+)?(?:a|an|the)?\s*(?:chart|plot|graph|histogram|bar|pie|line|scatter|box)\b",
     re.I,
 )
@@ -525,6 +540,17 @@ def _flag_aliases(
     return aliases
 
 
+def _value_phrase_forms(phrase: str) -> list[str]:
+    """Plural/singular forms of a single-word category value: draw -> draws, draws -> draw."""
+    forms = [phrase]
+    if " " not in phrase and len(phrase) > 3 and not phrase.isdigit():
+        if phrase.endswith("s") and not phrase.endswith("ss"):
+            forms.append(phrase[:-1])
+        else:
+            forms.append(phrase + "s")
+    return forms
+
+
 def _find_value_matches(
     padded: str, data: pd.DataFrame, profile: DatasetProfile
 ) -> list[tuple[str, list[str]]]:
@@ -547,10 +573,11 @@ def _find_value_matches(
             if len(phrase) < 3 or phrase in seen or phrase in _IMPLICIT_STOP_VALUES:
                 continue
             seen.add(phrase)
-            if f" {phrase} " in padded:
-                cols = groups.setdefault(phrase, [])
-                if col not in cols:
-                    cols.append(col)
+            for form in _value_phrase_forms(phrase):
+                if f" {form} " in padded:
+                    cols = groups.setdefault(form, [])
+                    if col not in cols:
+                        cols.append(col)
     ordered = sorted(groups.items(), key=lambda item: len(item[0]), reverse=True)
     picked: list[tuple[str, list[str]]] = []
     for phrase, cols in ordered:
@@ -558,6 +585,12 @@ def _find_value_matches(
             continue
         picked.append((phrase, cols))
     return picked
+
+
+_VALUE_WORD_CONTEXT = (
+    r"(?:wins?|won|loss(?:es)?|lost|draws?|drawn|ties?|victory|victories|defeats?|"
+    r"rate|rates|percentage|percent|share|proportion|accuracy|correct|incorrect)"
+)
 
 
 def _value_matches(
@@ -569,25 +602,89 @@ def _value_matches(
 ) -> list[tuple[str, list[str]]]:
     """Value mentions in a question, ignoring column-name phrases (e.g. "home goals").
 
-    A word is kept when it is itself a category value: if a ``home`` column exists
-    and another column contains the value "home", "how many home matches ..."
-    still filters on that value.
+    A word is kept when it is itself a category value in an outcome/rate phrase
+    ("home wins", "draw rate"), so "how many home matches did X play?" still finds
+    the ``home`` column while "home win rate" still finds the class value.
     """
     padded = _norm(question)
     present = {phrase for phrase, _ in _find_value_matches(padded, data, profile)}
     for variant, col in variants:
-        if col not in exclude_columns or variant in present:
+        if variant not in present:
             continue
-        padded = padded.replace(f" {variant} ", " ")
+        if col in exclude_columns:
+            # Numeric measure names ("home goals" -> homeGoals) are never filters.
+            padded = padded.replace(f" {variant} ", " ")
+            continue
+        keep = re.search(rf"\b{re.escape(variant)}\s+{_VALUE_WORD_CONTEXT}\b", question, flags=re.I)
+        if not keep:
+            padded = padded.replace(f" {variant} ", " ")
     padded = " " + re.sub(r"\s+", " ", padded).strip() + " "
     return _find_value_matches(padded, data, profile)
 
 
 def _actual_category_value(data: pd.DataFrame, col: str, phrase: str) -> str:
     for value in data[col].dropna().astype(str).str.strip().unique():
-        if _norm(value).strip() == phrase:
+        actual = _norm(value).strip()
+        if actual == phrase or phrase in _value_phrase_forms(actual):
             return str(value)
     return phrase
+
+
+def _restrict_matches_by_column_scope(
+    question: str, matches: list[tuple[str, list[str]]], data: pd.DataFrame
+) -> list[tuple[str, list[str]]]:
+    """Narrow team/entity matches when a column-name modifier scopes the rows.
+
+    "home matches for Real Madrid" restricts the Real Madrid match (usually
+    ``home`` OR ``away``) to the ``home`` column. Column names are discovered
+    from the data, not hard-coded.
+    """
+    ql = question.lower()
+    scoped: str | None = None
+    for raw_col in data.columns:
+        col = str(raw_col)
+        words = _camel_words(col)
+        if len(words) != 1 or len(col) < 3:
+            continue
+        if re.search(
+            rf"\b{re.escape(col.lower())}\s+(?:matches|games|fixtures|rows|records|events|orders|visits|sessions)\b",
+            ql,
+        ):
+            scoped = col
+            break
+    if scoped is None:
+        return matches
+    out: list[tuple[str, list[str]]] = []
+    for phrase, cols in matches:
+        if len(cols) > 1 and scoped in cols and phrase != _norm(scoped).strip():
+            out.append((phrase, [scoped]))
+        else:
+            out.append((phrase, cols))
+    return out
+
+
+def _reduce_target_value_matches(
+    matches: list[tuple[str, list[str]]],
+    target_name: str | None,
+    question: str,
+) -> list[tuple[str, list[str]]]:
+    """When a value is both the target class and another column's value, use the target.
+
+    "home wins" / "draw rate" refer to the target's ``home``/``draw`` class even
+    if a second column (e.g. a prediction pick) also stores ``home``.
+    """
+    if target_name is None:
+        return matches
+    ql = question.lower()
+    if not (_m(ql, _OUTCOME_WORDS) or _m(ql, _RATE_WORDS) or _m(ql, _FLAG_RATE_WORDS)):
+        return matches
+    out: list[tuple[str, list[str]]] = []
+    for phrase, cols in matches:
+        if target_name in cols and len(cols) > 1:
+            out.append((phrase, [target_name]))
+        else:
+            out.append((phrase, cols))
+    return out
 
 
 def _measure_columns(
@@ -697,7 +794,10 @@ def _implicit_value_answer(
     measure_cols = [] if count_phrase else _measure_columns(question, numeric_cols, variants, aliases)
     # Strip full column names only: a short alias ("month" for tenure_months) must
     # not erase a category value that happens to contain the same word.
+    target_col_name = info["name"] if info is not None else None
     matches = _value_matches(question, data, profile, variants, set(numeric_cols))
+    matches = _reduce_target_value_matches(matches, target_col_name, question)
+    matches = _restrict_matches_by_column_scope(question, matches, data)
     if not matches:
         return None
     agg = _detect_agg(ql)
@@ -729,7 +829,8 @@ def _implicit_value_answer(
 
     if not measure_cols and rate_intent and info is not None and target_name in data.columns:
         # A value that belongs to the target column names the class of interest
-        # ("what share of X are <class>?"); other values are filters.
+        # ("what share of X are <class>?"); other values are filters. With no
+        # filter values this is the overall share of that class ("draw percentage").
         class_phrase: str | None = None
         filter_matches: list[tuple[str, list[str]]] = []
         for phrase, cols in matches:
@@ -738,11 +839,15 @@ def _implicit_value_answer(
                 filter_matches.append((phrase, non_target))
             elif class_phrase is None:
                 class_phrase = phrase
-        if not filter_matches:
+        if not filter_matches and class_phrase is None:
             return None
-        mask, cond_text = _value_condition_mask(data, filter_matches)
-        if mask is None:
-            return None
+        if filter_matches:
+            mask, cond_text = _value_condition_mask(data, filter_matches)
+            if mask is None:
+                return None
+        else:
+            mask = pd.Series(True, index=data.index)
+            cond_text = ""
         classes = [
             str(c) for c in (
                 info.get("classes") or sorted(data[target_name].dropna().astype(str).unique().tolist())
@@ -758,17 +863,21 @@ def _implicit_value_answer(
             )
         else:
             positive = classes[-1] if len(classes) == 2 else None
-        note = f"Filter applied: {cond_text}."
-        if matched > 10:
-            note += " Table shows the first 10 matching rows."
+        note = f"Filter applied: {cond_text}." if cond_text else ""
         if positive is not None:
             hit = int((series == positive).sum())
             valid = int(len(series))
             rate = round(100.0 * hit / valid, 1) if valid else 0.0
-            text = (
-                f"Among the **{matched:,}** matching rows (out of {total:,}), **{rate}%** have "
-                f"`{target_name}` = `{positive}` ({hit:,} of {valid:,} rows)."
-            )
+            if cond_text:
+                text = (
+                    f"Among the **{matched:,}** matching rows (out of {total:,}), **{rate}%** have "
+                    f"`{target_name}` = `{positive}` ({hit:,} of {valid:,} rows)."
+                )
+            else:
+                text = (
+                    f"Across the **{valid:,}** rows with a recorded `{target_name}` value, "
+                    f"**{rate}%** have `{target_name}` = `{positive}` ({hit:,} of {valid:,} rows)."
+                )
             table_frame = pd.DataFrame(
                 {
                     "metric": [f"{positive} rows", "rate (%)", "matching rows"],
@@ -796,8 +905,8 @@ def _implicit_value_answer(
             answer=text,
             kind="filter",
             table=_records(table_frame),
-            rows_matched=matched,
-            note=note,
+            rows_matched=matched if filter_matches else valid,
+            note=note or None,
         )
 
     if measure_cols and agg in _STAT_AGGS:
@@ -1036,6 +1145,54 @@ def _distribution_answer(question: str, data: pd.DataFrame, info: dict[str, Any]
     return QAAnswer(question=question, answer=text, kind="target", rows_matched=len(values))
 
 
+def _filtered_target_distribution_answer(
+    question: str,
+    data: pd.DataFrame,
+    info: dict[str, Any],
+    filter_matches: list[tuple[str, list[str]]],
+) -> QAAnswer | None:
+    """Target class distribution inside rows selected by implicit category filters."""
+    mask, cond_text = _value_condition_mask(data, filter_matches)
+    if mask is None:
+        return None
+    target = info["name"]
+    matched = int(mask.sum())
+    series = data.loc[mask, target].dropna().astype(str)
+    total = len(data)
+    if series.empty:
+        return QAAnswer(
+            question=question,
+            answer=f"No rows with a recorded `{target}` value where {cond_text} (out of {total:,} rows).",
+            kind="filter",
+            rows_matched=0,
+            note=f"Filter applied: {cond_text}.",
+        )
+    counts = series.value_counts()
+    valid = int(counts.sum()) or 1
+    table = pd.DataFrame(
+        {
+            "class": counts.index.astype(str),
+            "rows": counts.values.astype(int),
+            "share (%)": (100.0 * counts.values / valid).round(1),
+        }
+    )
+    parts = ", ".join(
+        f"`{cls}` {count:,} ({100.0 * count / valid:.1f}%)" for cls, count in counts.items()
+    )
+    text = (
+        f"Among the **{matched:,}** rows where {cond_text} (out of {total:,}), `{target}` has "
+        f"**{len(counts)}** classes across {valid:,} non-missing rows: {parts}."
+    )
+    return QAAnswer(
+        question=question,
+        answer=text,
+        kind="filter",
+        table=_records(table),
+        rows_matched=matched,
+        note=f"Filter applied: {cond_text}.",
+    )
+
+
 def _drivers_answer(question: str, modeling: ModelingResult | None) -> QAAnswer:
     if modeling is None or modeling.best() is None:
         text = (
@@ -1256,6 +1413,19 @@ def _detect_group_column(
     if target_group_hits:
         return target_group_hits[0]
 
+    # Chart/count phrasing without "by": "pie chart of modelPick", "bar chart of region".
+    # The target column is left to the overall/filtered target-distribution handlers.
+    non_target_categorical = categorical - ({target_cat} if target_cat else set())
+    for match in re.finditer(
+        r"\b(?:distribution|breakdown|share|proportion|counts?|frequency|pie(?:\s+chart)?|"
+        r"bar(?:\s+chart)?|chart|plot)\s+(?:of|for|showing|show)\s+(.+)",
+        question,
+        flags=re.I,
+    ):
+        col = _find_column(question[match.start(1):], variants, allowed=non_target_categorical)
+        if col is not None:
+            return col
+
     # No "by/per/..." marker: questions like "which location has the highest average price?"
     # or "which species has the highest average petal length?" still ask for a grouped
     # comparison. "What is/are ...?" and "what percentage ...?" are statistics/distribution
@@ -1290,25 +1460,95 @@ def _grouped_answer(
     rows_count = sub.groupby(group_col).size().rename("rows")
     total_groups = int(len(rows_count))
     agg = _detect_agg(ql)
-    rate_intent = _m(ql, _RATE_WORDS)
+    rate_intent = _m(ql, _RATE_WORDS) or _m(ql, r"\baccuracy\b")
     numeric_cols = {c.name for c in profile.columns if c.role == "numeric"} & set(map(str, data.columns))
     categorical_cols = {c.name for c in profile.columns if c.role == "categorical"}
-    metric_col = _find_column(ql, variants, allowed=numeric_cols) if agg is not None else None
-    if metric_col is None and agg is None:
-        mentioned_numeric = _find_column(ql, variants, allowed=numeric_cols)
-        if mentioned_numeric is not None and mentioned_numeric != group_col:
-            metric_col = mentioned_numeric
-            # "which league has the most homeGoals?" asks for a total, while a
-            # bare "... highest homeGoals by league" defaults to the average.
-            agg = "sum" if _m(ql, r"\bmost\b") and not _m(ql, r"\b(highest|top|average|avg|mean)\b") else "mean"
     target_name = info["name"] if info else None
     target_is_categorical = info is not None and info["task"] == "classification" and target_name != group_col
     target_is_numeric = info is not None and info["task"] == "regression" and target_name != group_col
-    if metric_col is None and agg is not None and target_is_numeric:
-        metric_col = target_name  # type: ignore[assignment]
-    if metric_col is None and target_is_numeric and agg is None and not rate_intent:
-        metric_col = target_name  # type: ignore[assignment]
-        agg = "mean"
+
+    # Boolean-flag rates by group: "accuracy by league", "pass rate by region".
+    flag_res = _resolve_flag(question, data, profile, variants, target_name=target_name)
+    if (
+        flag_res is not None
+        and flag_res[0] != group_col
+        and flag_res[0] != target_name
+        and (rate_intent or agg is None)
+    ):
+        flag_col, truthy, falsy, negative = flag_res
+        desired_key = falsy if negative else truthy
+        flag_sub = sub.loc[sub[flag_col].notna()].copy()
+        if flag_sub.empty:
+            return QAAnswer(
+                question=question,
+                answer=f"`{flag_col}` has no non-missing values to group by `{group_col}`.",
+                kind="group",
+            )
+        flags_series = flag_sub[flag_col].astype(str).str.strip().str.lower()
+        flag_sub["__hit"] = (flags_series == desired_key).astype(int)
+        grouped = flag_sub.groupby(group_col).agg(rows=("__hit", "size"), hits=("__hit", "sum"))
+        grouped["hits"] = grouped["hits"].astype(int)
+        grouped["rate_pct"] = (100.0 * grouped["hits"] / grouped["rows"]).round(1)
+        actual_desired = next(
+            (
+                v for v in flag_sub[flag_col].dropna().astype(str).str.strip().unique()
+                if v.lower() == desired_key
+            ),
+            desired_key,
+        )
+        hit_col = f"{flag_col} = {actual_desired}"
+        grouped = grouped.rename(columns={"hits": hit_col, "rate_pct": "rate (%)"})
+        asc, explicit = _sort_direction(ql, default_asc=False)
+        direction = "lowest" if asc else "highest"
+        n_requested = _requested_n(ql)
+        shown = _sorted_head(grouped, "rate (%)", asc, n_requested)
+        top_group = str(shown.index[0])
+        top_row = shown.iloc[0]
+        narrative = (
+            f"`{flag_col}` = `{actual_desired}` rate by `{group_col}`. "
+            f"{direction.capitalize()}: **{top_group}** with **{float(top_row['rate (%)']):.1f}%** "
+            f"({int(top_row[hit_col]):,} of {int(top_row['rows']):,} rows)."
+        )
+        shown_print = shown.reset_index().rename(columns={shown.index.name or "index": group_col})
+        for col in shown_print.columns:
+            if pd.api.types.is_float_dtype(shown_print[col]):
+                shown_print[col] = shown_print[col].round(2)
+        return QAAnswer(
+            question=question,
+            answer=narrative,
+            kind="group",
+            table=_records(shown_print),
+            rows_matched=int(shown["rows"].sum()),
+            note=_group_note(len(shown), int(len(grouped)), n_requested),
+        )
+
+    mentioned_metrics = [
+        col for col in _measure_columns(ql, numeric_cols, variants) if col != group_col
+    ]
+    metric_col = mentioned_metrics[0] if mentioned_metrics else None
+    if metric_col is not None and agg is None:
+        # "which league has the most homeGoals?" asks for a total, while a
+        # bare "... highest homeGoals by league" defaults to the average.
+        # "top 5 teams by goals" (no average wording) also means totals.
+        if _m(ql, r"\b(top|bottom)\s+\d+\b") and not _m(
+            ql, r"\b(average|avg|mean|median|rate|rates|percentage|percent|share|proportion|ratio)\b"
+        ):
+            agg = "sum"
+        else:
+            agg = "sum" if _m(ql, r"\bmost\b") and not _m(ql, r"\b(highest|top|average|avg|mean)\b") else "mean"
+    row_count_intent = bool(
+        _m(
+            ql,
+            r"\b(how many rows|number of rows|row counts?|count of rows|most rows|fewest rows|"
+            r"rows? (?:in each|per|by|for each)|rows? for each)\b",
+        )
+    )
+    if metric_col is None and not row_count_intent:
+        if agg is not None and target_is_numeric:
+            metric_col = target_name  # type: ignore[assignment]
+        if target_is_numeric and agg is None and not rate_intent:
+            metric_col = target_name  # type: ignore[assignment]
+            agg = "mean"
 
     mentions_target = (
         target_name is not None and target_name in data.columns
@@ -1323,17 +1563,39 @@ def _grouped_answer(
     sort_col: str
     narrative: str
 
+    target_classes: list[str] = []
+    if target_is_categorical and info is not None and target_name is not None and target_name in data.columns:
+        target_classes = [
+            str(c) for c in (info["classes"] or sorted(sub[target_name].dropna().astype(str).unique().tolist()))
+        ]
+    # "draw a pie chart showing share of matches by league" uses "draw" as a
+    # chart verb, not the target class value "draw"; ignore chart-verb phrases.
+    class_question = re.sub(
+        r"\bdraw\s+(?:me\s+)?(?:(?:a|an|the)\s+)?(?:[\w-]+\s+)?"
+        r"(?:chart|plot|graph|diagram|histogram|visuali[sz]ation|pie|bar|line|scatter|donut|doughnut)\b",
+        " ",
+        question,
+        flags=re.I,
+    )
+    padded_q = _norm(class_question)
+    class_mentioned = any(
+        f" {phrase} " in padded_q
+        for phrase in (_norm(cls).strip() for cls in target_classes)
+        if len(phrase) >= 2 and phrase not in _IMPLICIT_STOP_VALUES
+    )
     if (
         target_is_categorical
         and info is not None
         and target_name is not None
         and target_name in data.columns
-        and (rate_intent or mentions_target or agg is None)  # bare "churn by contract_type" -> distribution
+        # The breakdown is about the target: either its name or one of its class
+        # values is in the question ("churn rate by contract_type", "draw rate by
+        # league"). "share of matches by league" has neither and counts rows.
+        and (mentions_target or class_mentioned)
         and not (agg in _STAT_AGGS and metric_col is not None and not rate_intent)
-        and not (mentions_target is False and rate_intent is False and _find_column(ql, variants, allowed=categorical_cols) is not None)
     ):
         series = sub[target_name].astype(str)
-        classes = [str(c) for c in (info["classes"] or sorted(series.dropna().unique().tolist()))]
+        classes = target_classes or [str(c) for c in (info["classes"] or sorted(series.dropna().unique().tolist()))]
         result = rows_count.to_frame()
         if len(classes) == 2:
             positive = classes[-1]
@@ -1364,22 +1626,28 @@ def _grouped_answer(
             )
             table_note = _group_note(len(shown), total_groups, n_requested)
     elif metric_col is not None and agg in _STAT_AGGS:
-        values = pd.to_numeric(sub[metric_col], errors="coerce")
+        metric_cols = mentioned_metrics if len(mentioned_metrics) > 1 else [metric_col]
+        label = " + ".join(metric_cols)
+        if len(metric_cols) > 1 and agg in ("sum", "mean"):
+            numeric_frame = sub[metric_cols].apply(pd.to_numeric, errors="coerce")
+            values = numeric_frame.sum(axis=1, min_count=1)
+        else:
+            values = pd.to_numeric(sub[metric_col], errors="coerce")
         pairs = pd.DataFrame({"group": sub[group_col].values, "value": values.values}).dropna()
         if pairs.empty:
             return QAAnswer(
                 question=question,
-                answer=f"`{metric_col}` has no numeric values to aggregate.",
+                answer=f"`{label}` has no numeric values to aggregate.",
                 kind="group",
             )
-        stats = pairs.groupby("group")["value"].agg(agg).rename(f"{agg} {metric_col}")
+        stats = pairs.groupby("group")["value"].agg(agg).rename(f"{agg} {label}")
         result = pd.concat([rows_count, stats], axis=1)
-        sort_col = f"{agg} {metric_col}"
+        sort_col = f"{agg} {label}"
         shown = _sorted_head(result, sort_col, asc, n_requested)
         top_group = str(shown.index[0])
         top_row = shown.iloc[0]
         narrative = (
-            f"{_AGG_LABELS[agg]} `{metric_col}` by `{group_col}`. "
+            f"{_AGG_LABELS[agg]} `{label}` by `{group_col}`. "
             f"{direction.capitalize()}: **{top_group}** with **{_num(top_row[sort_col])}** "
             f"(from {int(top_row['rows']):,} rows)."
         )
@@ -1439,6 +1707,32 @@ def _stat_answer(question: str, data: pd.DataFrame, col: str, agg: str) -> QAAns
     return QAAnswer(question=question, answer=text, kind="stat", rows_matched=len(values))
 
 
+def _combined_measure_answer(
+    question: str, data: pd.DataFrame, measures: list[str], agg: str
+) -> QAAnswer | None:
+    """Statistic of several numeric columns added together row by row."""
+    cols = [col for col in measures if col in data.columns]
+    if len(cols) < 2:
+        return None
+    frame = pd.DataFrame({col: pd.to_numeric(data[col], errors="coerce") for col in cols})
+    values = frame.sum(axis=1, min_count=1).dropna()
+    if values.empty:
+        return None
+    stat = float(getattr(values, agg)())
+    label = " + ".join(f"`{col}`" for col in cols)
+    if agg == "sum":
+        text = (
+            f"Total of {label} across all {len(values):,} rows with a value is **{_num(stat)}** "
+            f"(min {_num(values.min())}, max {_num(values.max())})."
+        )
+    else:
+        text = (
+            f"{_AGG_LABELS[agg]} of {label} per row across {len(values):,} rows with a value is "
+            f"**{_num(stat)}** (min {_num(values.min())}, max {_num(values.max())})."
+        )
+    return QAAnswer(question=question, answer=text, kind="stat", rows_matched=len(values))
+
+
 def _boolean_flag_answer(question: str, data: pd.DataFrame, col: str, ql: str) -> QAAnswer | None:
     """Answer "how many orders were shipped?" for a Yes/No or True/False column."""
     if _m(ql, r"\b(unique|distinct|different|missing|null|empty)\b"):
@@ -1465,7 +1759,212 @@ def _boolean_flag_answer(question: str, data: pd.DataFrame, col: str, ql: str) -
     )
 
 
-def _counts_answer(question: str, data: pd.DataFrame, col: str) -> QAAnswer:
+def _flag_truthy_map(data: pd.DataFrame, profile: DatasetProfile) -> dict[str, tuple[str, str]]:
+    """Categorical Yes/No, True/False or 1/0 columns mapped to (truthy, falsy)."""
+    flags: dict[str, tuple[str, str]] = {}
+    for col_profile in profile.columns:
+        name = col_profile.name
+        if name not in data.columns or col_profile.role in ("numeric", "datetime", "text", "id"):
+            continue
+        values = data[name].dropna().astype(str).str.strip()
+        lowered = {value.lower() for value in values.unique()}
+        if lowered == {"yes", "no"}:
+            flags[name] = ("yes", "no")
+        elif lowered == {"true", "false"}:
+            flags[name] = ("true", "false")
+        elif lowered == {"1", "0"}:
+            flags[name] = ("1", "0")
+    return flags
+
+
+def _resolve_flag(
+    question: str,
+    data: pd.DataFrame,
+    profile: DatasetProfile,
+    variants: list[tuple[str, str]],
+    target_name: str | None = None,
+) -> tuple[str, str, str, bool] | None:
+    """Find the boolean flag column a rate/accuracy/listing question refers to.
+
+    Returns (column, truthy, falsy, negative_intent). A named flag column/alias
+    wins; otherwise words like "accuracy"/"correct"/"passed" pick a boolean
+    column when the dataset has one, so "modelPick accuracy" can use a separate
+    ``correct`` column without hard-coding either name.
+    """
+    flags = _flag_truthy_map(data, profile)
+    if target_name is not None:
+        flags.pop(target_name, None)
+    if not flags:
+        return None
+    ql = question.lower()
+    hits = _find_columns_in_order(question, variants, allowed=set(flags))
+    hit = hits[0] if hits else None
+    term_hit = _m(ql, _FLAG_WORDS)
+    if hit is None and not term_hit:
+        return None
+    if hit is None:
+        qwords = {_stem(word) for word in re.findall(r"[a-z0-9]+", ql) if len(word) >= 3}
+        named = [col for col in flags if _name_words(col) & qwords]
+        if named:
+            hit = named[0]
+        else:
+            # "accuracy"/"correct"/"passed" can describe a flag column under a
+            # different name, but only when the column name itself reads like an
+            # outcome indicator ("correct", "passed", "is_valid"...). An unrelated
+            # Yes/No column (e.g. "is_senior") must not stand in for accuracy.
+            indicators = {_stem(word) for word in _FLAG_INDICATOR_WORDS}
+            indicator_cols = [col for col in flags if _name_words(col) & indicators]
+            if indicator_cols:
+                hit = indicator_cols[0]
+            else:
+                # Explicit yes/no/true/false wording: use the matching boolean column.
+                verbal = [
+                    col
+                    for col in flags
+                    if re.search(rf"\b{re.escape(flags[col][0])}\b", ql)
+                ]
+                if verbal:
+                    hit = verbal[0]
+                else:
+                    return None
+    truthy, falsy = flags[hit]
+    neg_hit = _m(ql, _FLAG_NEGATIVE_WORDS)
+    explicit_not = _m(ql, r"\b(?:not|isn't|aren't|wasn't|weren't)\s+(?:correct|accurate|true|passed?)\b")
+    positive_hit = _m(ql, _FLAG_POSITIVE_WORDS)
+    negative = neg_hit and (not positive_hit or explicit_not)
+    return hit, truthy, falsy, negative
+
+
+def _flag_metric_answer(
+    question: str,
+    data: pd.DataFrame,
+    profile: DatasetProfile,
+    variants: list[tuple[str, str]],
+    group_col: str | None,
+    info: dict[str, Any] | None,
+) -> QAAnswer | None:
+    """Answer share/count/listing questions about Yes/No or True/False columns."""
+    if group_col is not None:
+        return None
+    target_name = info["name"] if info is not None else None
+    resolved = _resolve_flag(question, data, profile, variants, target_name=target_name)
+    if resolved is None:
+        return None
+    col, truthy, falsy, negative = resolved
+    ql = question.lower()
+    if _m(ql, r"\b(unique|distinct|different|missing|null|empty)\b"):
+        return None
+    # Advice questions ("how do I improve accuracy?") are not dataset lookups.
+    if _m(
+        ql,
+        r"\bhow (?:do|can|could|should|would|might|to)\b.*\b(get|improve|increase|boost|raise|"
+        r"achieve|make|reduce|lower|fix|handle|deal|become|keep)\b",
+    ):
+        return None
+    rate_intent = _m(ql, _RATE_WORDS) or _m(ql, r"\baccuracy\b")
+    count_intent = _m(ql, r"\b(how many|how much|count|number of)\b")
+    listing_intent = (
+        _m(ql, r"\b(show|list|display|find|see|give me)\b") and not rate_intent and not count_intent
+    )
+    if not (rate_intent or count_intent or listing_intent):
+        return None
+    # Positive counts already go through the long-standing boolean-flag count path.
+    direct = _find_columns_in_order(question, variants, allowed={col})
+    if count_intent and not rate_intent and not negative and direct:
+        return None
+
+    numeric_cols = {c.name for c in profile.columns if c.role == "numeric"} & set(map(str, data.columns))
+    matches = _reduce_target_value_matches(
+        _value_matches(question, data, profile, variants, numeric_cols), target_name, question
+    )
+    filter_matches: list[tuple[str, list[str]]] = []
+    for phrase, cols in matches:
+        non_flag = [c for c in cols if c != col]
+        if non_flag:
+            filter_matches.append((phrase, non_flag))
+    mask: pd.Series | None = None
+    cond_text = ""
+    if filter_matches:
+        mask, cond_text = _value_condition_mask(data, filter_matches)
+        if mask is None:
+            return None
+    valid_mask = data[col].notna()
+    if mask is not None:
+        valid_mask &= mask
+    subset = data.loc[valid_mask]
+    if subset.empty:
+        return QAAnswer(
+            question=question,
+            answer=f"No rows with a recorded `{col}` value match {cond_text or 'the question'}.",
+            kind="filter",
+            rows_matched=0,
+        )
+    desired_key = falsy if negative else truthy
+    series_lower = subset[col].astype(str).str.strip().str.lower()
+    hit_mask = series_lower == desired_key
+    valid = int(len(subset))
+    hits = int(hit_mask.sum())
+    rate = round(100.0 * hits / valid, 1) if valid else 0.0
+    actual_desired = next(
+        (v for v in subset[col].dropna().astype(str).str.strip().unique() if v.lower() == desired_key),
+        desired_key,
+    )
+    matched_rows = int(mask.sum()) if mask is not None else len(data)
+    note = f"Filter applied: {cond_text}." if cond_text else ""
+    if rate_intent:
+        if cond_text:
+            text = (
+                f"Among the **{matched_rows:,}** rows matching {cond_text} ({valid:,} with a recorded "
+                f"`{col}` value), **{rate}%** have `{col}` = `{actual_desired}` ({hits:,} of {valid:,} rows)."
+            )
+            if "accuracy" in ql and col.lower() not in ql:
+                text += f"\nUsing `{col}` as the accuracy indicator."
+        else:
+            text = (
+                f"Across the **{valid:,}** rows with a recorded `{col}` value, **{rate}%** have "
+                f"`{col}` = `{actual_desired}` ({hits:,} of {valid:,} rows)."
+            )
+            if "accuracy" in ql and col.lower() not in ql:
+                text += f"\nUsing `{col}` as the accuracy indicator."
+        table = pd.DataFrame(
+            {
+                "metric": [f"{col} = {actual_desired} rows", "share (%)", "rows with a recorded value"],
+                "value": [f"{hits:,}", f"{rate:.1f}%", f"{valid:,}"],
+            }
+        )
+        return QAAnswer(
+            question=question,
+            answer=text,
+            kind="stat",
+            table=_records(table),
+            rows_matched=matched_rows if cond_text else valid,
+            note=note or None,
+        )
+    if listing_intent:
+        shown = subset.loc[hit_mask].head(20)
+        left = f" where {cond_text}" if cond_text else ""
+        note_list = (note + " " if note else "") + f"Filter applied: `{col}` = `{actual_desired}`."
+        if hits > len(shown):
+            note_list += f" Showing the first {len(shown)} matching rows."
+        return QAAnswer(
+            question=question,
+            answer=f"Showing {len(shown):,} of {hits:,} rows{left} with `{col}` = `{actual_desired}`.",
+            kind="list",
+            table=_records(shown),
+            rows_matched=hits,
+            note=note_list,
+        )
+    # Count with negative or indirect wording ("how many predictions were wrong?").
+    text = (
+        f"**{hits:,}** of {valid:,} rows with a recorded `{col}` value ({rate}%) have "
+        f"`{col}` = `{actual_desired}`."
+    )
+    if cond_text:
+        text += f" ({matched_rows:,} rows match {cond_text} in total.)"
+    return QAAnswer(question=question, answer=text, kind="overview", rows_matched=hits, note=note or None)
+
+
+def _counts_answer(question: str, data: pd.DataFrame, col: str, least: bool = False) -> QAAnswer:
     series = data[col].dropna().astype(str)
     counts = series.value_counts()
     total = int(counts.sum()) or 1
@@ -1476,13 +1975,152 @@ def _counts_answer(question: str, data: pd.DataFrame, col: str) -> QAAnswer:
             "share (%)": (100.0 * counts.values / total).round(1),
         }
     ).head(15)
-    top_value = str(counts.index[0]) if len(counts) else "n/a"
-    top_count = int(counts.iloc[0]) if len(counts) else 0
+    if len(counts):
+        pick_index = -1 if least else 0
+        top_value = str(counts.index[pick_index])
+        top_count = int(counts.iloc[pick_index])
+    else:
+        top_value, top_count = "n/a", 0
+    label = "Least common" if least else "Most common"
     text = (
         f"`{col}` has **{len(counts):,}** distinct values across {total:,} non-missing rows. "
-        f"Most common: **{top_value}** ({top_count:,} rows, {100.0 * top_count / total:.1f}%)."
+        f"{label}: **{top_value}** ({top_count:,} rows, {100.0 * top_count / total:.1f}%)."
     )
     return QAAnswer(question=question, answer=text, kind="stat", table=_records(table), rows_matched=total)
+
+
+def _extreme_row_answer(
+    question: str, data: pd.DataFrame, measures: list[str], ascending: bool
+) -> QAAnswer | None:
+    """The single row with the highest/lowest numeric value (or row-wise sum)."""
+    cols = [col for col in measures if col in data.columns]
+    if not cols:
+        return None
+    frame = pd.DataFrame({col: pd.to_numeric(data[col], errors="coerce") for col in cols})
+    key = frame.sum(axis=1, min_count=1)
+    valid = key.dropna()
+    if valid.empty:
+        return None
+    idx = valid.idxmin() if ascending else valid.idxmax()
+    row = data.loc[[idx]]
+    label = " + ".join(f"`{col}`" for col in cols)
+    value = float(key.loc[idx])
+    direction = "lowest" if ascending else "highest"
+    text = (
+        f"The row with the {direction} {label} is shown below (value **{_num(value)}**, "
+        f"out of {len(valid):,} rows with a value)."
+    )
+    return QAAnswer(
+        question=question,
+        answer=text,
+        kind="list",
+        table=_records(row),
+        rows_matched=1,
+        note="Showing the single matching row.",
+    )
+
+
+def _compare_measures_answer(
+    question: str, data: pd.DataFrame, measures: list[str]
+) -> QAAnswer | None:
+    """Side-by-side stats for two numeric columns ("compare A and B")."""
+    cols = [col for col in measures if col in data.columns][:2]
+    if len(cols) < 2:
+        return None
+    left, right = cols
+    pair = pd.DataFrame(
+        {left: pd.to_numeric(data[left], errors="coerce"), right: pd.to_numeric(data[right], errors="coerce")}
+    ).dropna()
+    if pair.empty:
+        return None
+    rows: list[dict[str, Any]] = [{"metric": "rows", left: int(len(pair)), right: int(len(pair))}]
+    for metric, label in (
+        ("mean", "mean"),
+        ("median", "median"),
+        ("sum", "sum"),
+        ("min", "min"),
+        ("max", "max"),
+    ):
+        rows.append(
+            {
+                "metric": label,
+                left: round(float(getattr(pair[left], metric)()), 3),
+                right: round(float(getattr(pair[right], metric)()), 3),
+            }
+        )
+    left_mean = float(pair[left].mean())
+    right_mean = float(pair[right].mean())
+    left_name = "`" + left + "`"
+    right_name = "`" + right + "`"
+    if abs(left_mean - right_mean) < 1e-12:
+        relation = "they have the same mean"
+    else:
+        higher, lower = (left_name, right_name) if left_mean > right_mean else (right_name, left_name)
+        relation = f"{higher} is higher on average"
+    text = (
+        f"Comparing {left_name} and {right_name} across {len(pair):,} rows where both have values: "
+        f"{left_name} mean **{_num(left_mean)}**, {right_name} mean **{_num(right_mean)}** "
+        f"({relation})."
+    )
+    return QAAnswer(question=question, answer=text, kind="stat", table=rows, rows_matched=len(pair))
+
+
+_ENTITY_NOUN_STOP = (
+    r"rows?|records?|entries|entry|observations?|data\s*points?|matches?|games?|fixtures?|"
+    r"orders?|transactions?|items?|events?|columns?|fields?|variables?|features?"
+)
+
+
+def _distinct_entity_answer(question: str, data: pd.DataFrame, profile: DatasetProfile) -> QAAnswer | None:
+    """Distinct values shared across overlapping columns ("how many unique teams?").
+
+    Some datasets split one entity over two columns (for example home/away team).
+    When no column matches the question and two or more categorical columns hold
+    mostly the same set of values, report how many distinct values they share.
+    """
+    ql = question.lower()
+    if _m(ql, rf"\b(?:{_ENTITY_NOUN_STOP})\b"):
+        return None
+    categoricals = [
+        c.name for c in profile.columns if c.role == "categorical" and c.name in data.columns
+    ]
+    sets: dict[str, set[str]] = {}
+    for col in categoricals:
+        values = data[col].dropna().astype(str).str.strip()
+        unique = set(values.unique())
+        if len(unique) >= 3:
+            sets[col] = unique
+    if len(sets) < 2:
+        return None
+    parent = {col: col for col in sets}
+
+    def find(col: str) -> str:
+        while parent[col] != col:
+            parent[col] = parent[parent[col]]
+            col = parent[col]
+        return col
+
+    cols_list = list(sets)
+    for i, left in enumerate(cols_list):
+        for right in cols_list[i + 1:]:
+            inter = len(sets[left] & sets[right])
+            union = len(sets[left] | sets[right])
+            if union and inter >= 3 and (inter / union) >= 0.5:
+                parent[find(right)] = find(left)
+    groups: dict[str, list[str]] = {}
+    for col in cols_list:
+        groups.setdefault(find(col), []).append(col)
+    components = [members for members in groups.values() if len(members) >= 2]
+    if not components:
+        return None
+    members = sorted(components[0], key=lambda c: list(data.columns).index(c))
+    union_values = set().union(*(sets[col] for col in members))
+    names = " and ".join(f"`{col}`" for col in members)
+    text = (
+        f"{names} together contain **{len(union_values):,}** distinct values "
+        f"(across {len(data):,} rows)."
+    )
+    return QAAnswer(question=question, answer=text, kind="overview", rows_matched=len(union_values))
 
 
 # ---------------------------------------------------------------------------
@@ -1602,6 +2240,10 @@ def _wants_chart(text: str) -> bool:
     return _m(text, _CHART_WORDS)
 
 
+def _wants_pie(text: str) -> bool:
+    return _m(text, r"\b(pie|donut|doughnut)(?:\s+chart)?s?\b")
+
+
 def _short_label(label: Any, limit: int = 22) -> str:
     text = str(label)
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -1680,6 +2322,54 @@ def _bar_chart_png(labels: list[str], values: list[float], title: str, value_lab
     return _figure_to_png(figure)
 
 
+def _pie_chart_png(labels: list[str], values: list[float], title: str, value_label: str) -> bytes:
+    pairs = [
+        (str(label), float(value))
+        for label, value in zip(labels, values)
+        if float(value) > 0 and np.isfinite(float(value))
+    ]
+    if not pairs:
+        raise ValueError("Pie chart needs positive values.")
+    pairs.sort(key=lambda item: item[1], reverse=True)
+    if len(pairs) > 12:
+        rest = sum(value for _, value in pairs[11:])
+        pairs = pairs[:11] + [("Other", rest)]
+    labels = [_short_label(label, 24) for label, _ in pairs]
+    values = [value for _, value in pairs]
+    total = sum(values) or 1.0
+    palette = [
+        "#2563EB", "#F59E0B", "#10B981", "#EF4444", "#8B5CF6", "#06B6D4",
+        "#EC4899", "#84CC16", "#F97316", "#6366F1", "#14B8A6", "#94A3B8",
+    ]
+    figure, ax = plt.subplots(figsize=(6.6, 3.6), dpi=140)
+    wedges, _ = ax.pie(
+        values,
+        colors=palette[: len(values)],
+        startangle=90,
+        counterclock=False,
+        wedgeprops={"edgecolor": "white", "linewidth": 1.4},
+    )
+    legend_labels = [
+        f"{label} — {value:,.0f} ({100.0 * value / total:.1f}%)"
+        if abs(value - round(value)) < 1e-9
+        else f"{label} — {value:,.2f} ({100.0 * value / total:.1f}%)"
+        for label, value in zip(labels, values)
+    ]
+    ax.legend(
+        wedges,
+        legend_labels,
+        loc="center left",
+        bbox_to_anchor=(1.0, 0.5),
+        frameon=False,
+        fontsize=8.5,
+        title=value_label,
+        title_fontsize=8.5,
+    )
+    ax.set_title(title, fontsize=10.5, color="#0F172A", loc="left", pad=10)
+    ax.axis("equal")
+    return _figure_to_png(figure)
+
+
 def _hist_chart_png(values: pd.Series, column: str) -> bytes:
     bins = int(min(30, max(8, len(values) ** 0.5)))
     figure, ax = plt.subplots(figsize=(6.6, 3.0), dpi=140)
@@ -1697,6 +2387,36 @@ def _hist_chart_png(values: pd.Series, column: str) -> bytes:
     return _figure_to_png(figure)
 
 
+def _grouped_hist_chart_png(frame: pd.DataFrame, value_col: str, group_col: str) -> bytes:
+    """Small multiples of a histogram, one panel per group (largest groups first)."""
+    counts = frame.groupby(group_col)[value_col].count().sort_values(ascending=False)
+    groups = list(counts.index[:4])
+    n_panels = len(groups)
+    cols = 2 if n_panels > 1 else 1
+    rows = (n_panels + cols - 1) // cols
+    figure, axes = plt.subplots(rows, cols, figsize=(6.6 * cols / 2 + 0.6, 2.5 * rows + 0.5), dpi=140, squeeze=False)
+    edges = np.histogram_bin_edges(
+        frame[value_col].astype(float).to_numpy(), bins=int(min(20, max(8, len(frame) ** 0.5)))
+    )
+    palette = ["#2563EB", "#F59E0B", "#10B981", "#8B5CF6"]
+    for index, group in enumerate(groups):
+        ax = axes[index // cols][index % cols]
+        values = frame.loc[frame[group_col] == group, value_col].astype(float)
+        ax.hist(values, bins=edges, color=palette[index % len(palette)], edgecolor="white", linewidth=0.7)
+        ax.set_title(
+            f"{_short_label(group_col, 18)} = {_short_label(group, 22)} (n={len(values)})",
+            fontsize=9,
+            color="#0F172A",
+            loc="left",
+        )
+        ax.tick_params(labelsize=7.5)
+        _style_chart_axes(ax, "y")
+    for index in range(n_panels, rows * cols):
+        axes[index // cols][index % cols].axis("off")
+    figure.suptitle(f"Distribution of {_short_label(value_col, 40)} by {_short_label(group_col, 30)}", fontsize=10.5, x=0.01, ha="left")
+    return _figure_to_png(figure)
+
+
 def _pick_chart_value_column(frame: pd.DataFrame, question_lower: str) -> tuple[str, str] | None:
     """Choose which numeric column of a rule-result table to plot."""
     numeric_cols = [str(c) for c in frame.columns if pd.api.types.is_numeric_dtype(frame[c])]
@@ -1707,6 +2427,10 @@ def _pick_chart_value_column(frame: pd.DataFrame, question_lower: str) -> tuple[
             lowered = col.lower()
             if any(token in lowered for token in ("rate", "share", "%")):
                 return col, col
+        # Cross-tab tables have one percentage column per class ("draw", "home").
+        for col in numeric_cols:
+            if f" {_norm(col).strip()} " in _norm(question_lower):
+                return col, f"{col} share (%)"
     agg = _detect_agg(question_lower)
     prefixes = {
         "mean": ("mean", "avg", "average"),
@@ -1745,9 +2469,50 @@ def _rule_charts(
     if not _wants_chart(question):
         return []
     ql = question.lower()
+    pie = _wants_pie(question)
     charts: list[bytes] = []
     try:
-        if answer.table and answer.kind in ("group", "target", "stat"):
+        # Numeric distributions come first: "histogram of X", "histogram of X by group",
+        # "distribution of X for <value>" all get a histogram (small multiples when
+        # grouped, restricted to matching rows when filtered).
+        if pie or _m(ql, r"\b(distribution|histogram|hist|spread|density)\b"):
+            numeric_cols = {c.name for c in profile.columns if c.role == "numeric"} & set(
+                map(str, data.columns)
+            )
+            variants = _column_variants([str(c) for c in data.columns])
+            col = _find_column(question, variants, allowed=numeric_cols)
+            if (
+                col is None
+                and info is not None
+                and info["task"] == "regression"
+                and info["name"] in numeric_cols
+            ):
+                col = info["name"]
+            if col is not None:
+                group_col = _detect_group_column(question, variants, profile, info, set(map(str, data.columns)))
+                series = pd.to_numeric(data[col], errors="coerce")
+                if group_col is not None and group_col != col and group_col in data.columns:
+                    work = pd.DataFrame({col: series, group_col: data[group_col]}).dropna()
+                    if len(work):
+                        charts.append(_grouped_hist_chart_png(work, col, group_col))
+                        return charts
+                else:
+                    value_filters = _value_matches(question, data, profile, variants, numeric_cols)
+                    if value_filters:
+                        mask, _cond = _value_condition_mask(data, value_filters)
+                        if mask is not None:
+                            series = series[mask]
+                    values = series.dropna().astype(float)
+                    if len(values):
+                        charts.append(_hist_chart_png(values, col))
+                        return charts
+        distribution_table = bool(
+            answer.table
+            and answer.kind == "filter"
+            and "class" in answer.table[0]
+            and set(map(str, answer.table[0].keys())) <= {"class", "rows", "share (%)"}
+        )
+        if answer.table and (answer.kind in ("group", "target", "stat") or distribution_table):
             frame = pd.DataFrame(answer.table)
             if len(frame) >= 1:
                 label_col = next(
@@ -1763,35 +2528,823 @@ def _rule_charts(
                         for label, value in zip(frame[label_col].tolist(), numeric_values)
                     ]
                     if pairs and any(abs(value) > 0 for _, value in pairs):
-                        charts.append(
-                            _bar_chart_png(
-                                [label for label, _ in pairs],
-                                [value for _, value in pairs],
-                                title=f"{value_label} by {label_col}",
-                                value_label=value_label,
-                            )
-                        )
+                        labels = [label for label, _ in pairs]
+                        values = [value for _, value in pairs]
+                        title = f"{value_label} by {label_col}"
+                        if pie and any(value > 0 for value in values):
+                            charts.append(_pie_chart_png(labels, values, title=title, value_label=value_label))
+                        else:
+                            charts.append(_bar_chart_png(labels, values, title=title, value_label=value_label))
                         return charts
-        if _m(ql, r"\b(distribution|histogram|hist|spread)\b"):
-            numeric_cols = {c.name for c in profile.columns if c.role == "numeric"} & set(
-                map(str, data.columns)
-            )
-            variants = _column_variants([str(c) for c in data.columns])
-            col = _find_column(question, variants, allowed=numeric_cols)
-            if (
-                col is None
-                and info is not None
-                and info["task"] == "regression"
-                and info["name"] in numeric_cols
-            ):
-                col = info["name"]
-            if col is not None:
-                values = pd.to_numeric(data[col], errors="coerce").dropna().astype(float)
-                if len(values):
-                    charts.append(_hist_chart_png(values, col))
     except Exception:
         return charts
     return charts
+
+
+def _try_parse_dates(series: pd.Series) -> pd.Series | None:
+    """Return a datetime series when a text column mostly contains dates/times."""
+    if pd.api.types.is_numeric_dtype(series):
+        return None
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series
+    non_null = series.dropna()
+    if len(non_null) == 0:
+        return None
+    sample = non_null.astype(str).head(20)
+    if not sample.str.contains(r"[-/:]", regex=True).any():
+        return None
+    try:
+        parsed = pd.to_datetime(series, errors="coerce", format="mixed")
+    except Exception:
+        return None
+    if parsed.notna().sum() / len(non_null) >= 0.85:
+        return parsed
+    return None
+
+
+def _date_range_answer(question: str, data: pd.DataFrame, variants: list[tuple[str, str]]) -> QAAnswer | None:
+    date_cols: list[tuple[str, pd.Series]] = []
+    for raw_col in data.columns:
+        parsed = _try_parse_dates(data[raw_col])
+        if parsed is not None and parsed.notna().any():
+            date_cols.append((str(raw_col), parsed))
+    if not date_cols:
+        return None
+    mentioned = [col for col in date_cols if _find_column(question, variants, allowed={col[0]}) is not None]
+    chosen = mentioned or date_cols
+    rows: list[dict[str, Any]] = []
+    parts: list[str] = []
+    for col, parsed in chosen:
+        valid = parsed.dropna()
+        earliest, latest = valid.min(), valid.max()
+        rows.append(
+            {
+                "column": col,
+                "earliest": earliest.isoformat(sep=" "),
+                "latest": latest.isoformat(sep=" "),
+                "rows": int(len(valid)),
+            }
+        )
+        parts.append(f"`{col}`: **{earliest.isoformat(sep=' ')}** to **{latest.isoformat(sep=' ')}** ({len(valid):,} rows)")
+    text = "Date range" + ("s" if len(chosen) > 1 else "") + " in the dataset: " + "; ".join(parts) + "."
+    return QAAnswer(question=question, answer=text, kind="stat", table=rows)
+
+
+def _target_answer(
+    question: str, info: dict[str, Any] | None, modeling: ModelingResult | None
+) -> QAAnswer:
+    if info is None:
+        return QAAnswer(
+            question=question,
+            answer=(
+                "No prediction target is set for this analysis. Choose a target column in the sidebar "
+                "before pressing **Analyze dataset** to train and compare models."
+            ),
+            kind="overview",
+        )
+    target = info["name"]
+    if info["task"] == "classification":
+        classes = info.get("classes") or []
+        text = (
+            f"The prediction target is `{target}` (classification) with **{len(classes)}** classes: "
+            + ", ".join(f"`{c}`" for c in classes)
+            + "."
+        )
+    else:
+        stats = info.get("summary") or {}
+        text = (
+            f"The prediction target is `{target}` (regression). Mean {_num(stats.get('mean'))}, "
+            f"median {_num(stats.get('median'))}, range {_num(stats.get('min'))} to {_num(stats.get('max'))}."
+        )
+    if modeling is not None and modeling.best() is not None:
+        best = modeling.best()
+        assert best is not None
+        text += (
+            f" Best model: **{best.name}** ({modeling.metric_label} "
+            f"{_fmt_score(best.cv_mean)} in cross-validation)."
+        )
+    return QAAnswer(question=question, answer=text, kind="overview")
+
+
+def _summary_answer(
+    question: str,
+    profile: DatasetProfile,
+    info: dict[str, Any] | None,
+    modeling: ModelingResult | None,
+) -> QAAnswer:
+    roles: dict[str, int] = {}
+    for col in profile.columns:
+        roles[col.role] = roles.get(col.role, 0) + 1
+    role_text = ", ".join(f"{count} {role}" for role, count in sorted(roles.items()))
+    missing_cells = sum(col.missing_count for col in profile.columns)
+    total_cells = max(1, profile.n_rows * profile.n_columns)
+    lines = [
+        f"This dataset has **{profile.n_rows:,}** rows and **{profile.n_columns}** columns ({role_text}).",
+        f"- Missing cells: {100.0 * missing_cells / total_cells:.1f}% ({missing_cells:,}); "
+        f"duplicate rows: {profile.duplicate_rows:,}.",
+    ]
+    if info is not None:
+        task_label = "classification" if info["task"] == "classification" else "regression"
+        lines.append(f"- Prediction target: `{info['name']}` ({task_label}).")
+        if modeling is not None and modeling.best() is not None:
+            best = modeling.best()
+            assert best is not None
+            lines.append(
+                f"- Best model: **{best.name}** ({modeling.metric_label} {_fmt_score(best.cv_mean)})."
+            )
+    numeric = [col.name for col in profile.columns if col.role == "numeric"][:3]
+    categorical = [col.name for col in profile.columns if col.role == "categorical"][:3]
+    if numeric:
+        lines.append("- Numeric columns include: " + ", ".join(f"`{c}`" for c in numeric) + ".")
+    if categorical:
+        lines.append("- Categorical columns include: " + ", ".join(f"`{c}`" for c in categorical) + ".")
+    return QAAnswer(question=question, answer="\n".join(lines), kind="overview")
+
+
+def _missing_rows_answer(
+    question: str,
+    data: pd.DataFrame,
+    profile: DatasetProfile,
+    variants: list[tuple[str, str]],
+) -> QAAnswer | None:
+    """List rows with missing values when the user asks to show/list them."""
+    ql = question.lower()
+    if not _m(ql, r"\b(show|list|display|find|see|give me|rows?|records?)\b"):
+        return None
+    if not _m(ql, r"\b(missing|nulls?|null|empty|blank|nan)\b"):
+        return None
+    if _m(ql, r"\b(columns?|fields?|variables?)\b"):
+        return None
+    mentioned = [
+        col for col in _find_columns_in_order(question, variants, allowed=set(map(str, data.columns)))
+    ]
+    if mentioned:
+        mask = data[mentioned].isna().any(axis=1)
+        scope = " or ".join(f"`{col}`" for col in mentioned)
+        what = f"missing values in {scope}"
+    else:
+        mask = data.isna().any(axis=1)
+        what = "any missing value"
+    matched = int(mask.sum())
+    shown = data.loc[mask].head(50)
+    if matched == 0:
+        return QAAnswer(
+            question=question,
+            answer=f"No rows with {what} (out of {len(data):,} rows).",
+            kind="list",
+            rows_matched=0,
+        )
+    note = f"Rows with {what}."
+    if matched > len(shown):
+        note += f" Showing the first {len(shown)} of {matched:,} matching rows."
+    return QAAnswer(
+        question=question,
+        answer=f"Showing {len(shown):,} of {matched:,} rows with {what} (out of {len(data):,} rows).",
+        kind="list",
+        table=_records(shown),
+        rows_matched=matched,
+        note=note,
+    )
+
+
+def _future_rows_answer(
+    question: str,
+    data: pd.DataFrame,
+    profile: DatasetProfile,
+    info: dict[str, Any] | None,
+    variants: list[tuple[str, str]],
+    numeric_cols: set[str],
+) -> QAAnswer | None:
+    """Show rows whose prediction target is blank ("future fixtures", "upcoming matches")."""
+    ql = question.lower()
+    if not _m(ql, r"\b(future|upcoming|unplayed|unresolved|pending|not yet played|yet to be played|to be played)\b"):
+        return None
+    if not _m(ql, r"\b(show|list|display|find|see|give me|what are|which are|fixtures?|matches?|games?|rows?)\b"):
+        return None
+    if info is None or "name" not in info or info["name"] not in data.columns:
+        return None
+    target = info["name"]
+    unresolved = data[target].isna()
+    if not unresolved.any():
+        return QAAnswer(
+            question=question,
+            answer=f"No rows have a blank `{target}`, so there are no future/unresolved rows to show.",
+            kind="list",
+            rows_matched=0,
+        )
+    matches = _value_matches(question, data, profile, variants, numeric_cols)
+    matches = _restrict_matches_by_column_scope(question, matches, data)
+    mask = unresolved
+    cond_text = ""
+    if matches:
+        value_mask, cond_text = _value_condition_mask(data, matches)
+        if value_mask is not None:
+            mask = mask & value_mask
+    matched = int(mask.sum())
+    if matched == 0:
+        return QAAnswer(
+            question=question,
+            answer=f"No future/unresolved rows match {cond_text or 'the question'} (out of {len(data):,} rows).",
+            kind="list",
+            rows_matched=0,
+        )
+    shown = data.loc[mask].head(50)
+    left = f" where {cond_text}" if cond_text else ""
+    note = f"Filter applied: `{target}` is blank" + (f" and {cond_text}." if cond_text else ".")
+    if matched > len(shown):
+        note += f" Showing the first {len(shown)} of {matched:,} matching rows."
+    return QAAnswer(
+        question=question,
+        answer=f"Showing {len(shown):,} of {matched:,} future/unresolved rows{left} (where `{target}` is blank), out of {len(data):,} total.",
+        kind="list",
+        table=_records(shown),
+        rows_matched=matched,
+        note=note,
+    )
+
+
+_PREDICTION_PIPELINE_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+def _is_prediction_request(question: str) -> bool:
+    """True for requests to *make* a prediction, not questions about past predictions.
+
+    "predict the result for A vs B", "forecast upcoming matches" and "what if X is 1"
+    are prediction requests; "what percentage of predictions were correct" or
+    "show incorrect predictions" are about an existing flag column and must not be
+    routed here just because they contain the word "predictions".
+    """
+    ql = question.lower()
+    if _m(
+        ql,
+        r"\b(who will win|who wins|which team will win|will win|what if|"
+        r"probability of (?:a|an|the)?\s*\w*\s*(?:win|victory|draw|loss|outcome))\b",
+    ):
+        return True
+    if _m(ql, r"\b(predict|predicts|predicting|forecast|forecasting)\b"):
+        return True
+    if _m(
+        ql,
+        r"\b(?:make|making|give me|generate|run|produce|create)\s+(?:me\s+)?(?:a\s+|some\s+|new\s+)?"
+        r"(?:predictions?|forecasts?|predicted results?)\b",
+    ):
+        return True
+    return False
+
+
+_VS_LEFT_STOP = {
+    "for", "the", "a", "an", "of", "match", "matches", "fixture", "fixtures", "game", "games",
+    "between", "predict", "predicts", "prediction", "predictions", "forecast", "outcome", "result",
+    "results", "who", "will", "win", "wins", "and", "to", "in", "on", "at", "probability", "what",
+    "if", "make", "show", "give", "me", "please", "next", "upcoming", "future", "against",
+}
+_VS_RIGHT_STOP = {
+    "in", "for", "on", "at", "who", "what", "with", "and", "please", "if", "next", "upcoming",
+    "future", "match", "matches", "fixture", "fixtures", "game", "games", "win", "wins", "will",
+    "probability", "to",
+}
+
+
+def _vs_sides(question: str) -> tuple[str, str] | None:
+    """Return the two names in an "A vs B" / "A versus B" phrase."""
+    vs_match = re.search(r"\b(?:vs\.?|versus)\b", question, flags=re.I)
+    if vs_match is None:
+        return None
+    left_tokens = re.findall(r"[A-Za-z0-9][\w'.-]*", question[: vs_match.start()])
+    right_tokens = re.findall(r"[A-Za-z0-9][\w'.-]*", question[vs_match.end():])
+    left: list[str] = []
+    for token in reversed(left_tokens):
+        if token.lower() in _VS_LEFT_STOP:
+            break
+        left.append(token)
+        if len(left) == 3:
+            break
+    right: list[str] = []
+    for token in right_tokens:
+        if token.lower() in _VS_RIGHT_STOP:
+            break
+        right.append(token)
+        if len(right) == 3:
+            break
+    if not left or not right:
+        return None
+    return " ".join(reversed(left)), " ".join(right)
+
+
+def _fuzzy_category_match(
+    phrase: str, columns: list[str], data: pd.DataFrame
+) -> tuple[list[str], dict[str, str]] | None:
+    """Match a free-text name to stored category values across columns.
+
+    "Manchester City" matches a stored "Man City" through exact word overlap
+    (city) plus a shared prefix (man-). Returns the matching columns and the
+    actual stored value per column, or None when nothing matches well enough.
+    """
+    words = [word for word in re.findall(r"[a-z0-9]+", phrase.lower()) if len(word) >= 2]
+    if not words:
+        return None
+    best_score = 0.0
+    best_cols: list[str] = []
+    named_values: dict[str, str] = {}
+    for col in columns:
+        if col not in data.columns:
+            continue
+        series = data[col].dropna()
+        if series.empty:
+            continue
+        values = series.astype(str).str.strip()
+        if values.nunique() > 200:
+            continue
+        col_score = 0.0
+        col_value: str | None = None
+        phrase_norm = " ".join(words)
+        for value in values.unique():
+            value_norm = _norm(value).strip()
+            value_words = value_norm.split()
+            if not value_words:
+                continue
+            if value_norm == phrase_norm:
+                score = 1.0
+            else:
+                points = 0.0
+                for word in words:
+                    for value_word in value_words:
+                        if word == value_word:
+                            points += 2.0
+                        elif (
+                            len(word) >= 4
+                            and len(value_word) >= 3
+                            and (word.startswith(value_word) or value_word.startswith(word))
+                        ):
+                            points += 1.0
+                score = points / float(len(words) + len(value_words))
+            if score > col_score:
+                col_score = score
+                col_value = str(value)
+        if col_value is not None and col_score >= 0.6:
+            if col_score > best_score + 1e-9:
+                best_score = col_score
+                best_cols = [col]
+                named_values = {col: col_value}
+            elif abs(col_score - best_score) <= 1e-9:
+                best_cols.append(col)
+                named_values[col] = col_value
+    if not best_cols:
+        return None
+    return best_cols, named_values
+
+
+def _extract_prediction_overrides(
+    question: str,
+    data: pd.DataFrame,
+    profile: DatasetProfile,
+    base_variants: list[tuple[str, str]],
+    numeric_cols: set[str],
+    feature_set: set[str],
+    target_name: str,
+) -> dict[str, Any]:
+    """Feature values stated in a prediction request.
+
+    Explicit numeric assignments ("pHome = 0.5") are parsed directly. Category
+    values are matched against the data; when two values belong to the same
+    set of columns (e.g. "Arsenal vs Chelsea" and the ``home``/``away``
+    columns) they are assigned in mention order using the column order.
+    """
+    ql = question.lower()
+    overrides: dict[str, Any] = {}
+    for feature in sorted(feature_set):
+        if feature not in numeric_cols or not pd.api.types.is_numeric_dtype(data[feature]):
+            continue
+        names = sorted({v for v, c in base_variants if c == feature}, key=len, reverse=True)
+        for name in names:
+            match = re.search(
+                rf"(?<![a-z0-9]){re.escape(name)}\s*(?:=|==|:|\bis\b|\bto\b)?\s*(-?\d+(?:\.\d+)?)\b",
+                ql,
+            )
+            if match:
+                overrides[feature] = float(match.group(1))
+                break
+
+    matches = _reduce_target_value_matches(
+        _value_matches(question, data, profile, base_variants, numeric_cols), target_name, question
+    )
+    padded = _norm(question)
+    candidates: list[tuple[int, str, list[str]]] = []
+    matched_phrases: set[str] = set()
+    for phrase, cols in matches:
+        feature_cols = [col for col in cols if col in feature_set]
+        if not feature_cols:
+            continue
+        pos = padded.find(f" {phrase} ")
+        if pos < 0:
+            pos = 10_000 + len(candidates)
+        candidates.append((pos, phrase, feature_cols))
+        matched_phrases.add(phrase)
+    candidates.sort(key=lambda item: item[0])
+
+    # "A vs B" fixtures: if one side is not an exact stored value (e.g. the user
+    # writes "Manchester City" but the column stores "Man City"), fuzzy-match it
+    # against the categorical feature columns the other side points at.
+    resolved: dict[tuple[str, str], str] = {}
+    sides = _vs_sides(question)
+    if sides is not None:
+        categorical_features = [
+            str(col)
+            for col in data.columns
+            if str(col) in feature_set and not pd.api.types.is_numeric_dtype(data[col])
+        ]
+        for side in sides:
+            side_norm = _norm(side).strip()
+            if not side_norm:
+                continue
+            # A side with extra words ("Cedar Falls City") may first have matched a
+            # shorter stored value inside it ("Cedar Falls"). Replace that partial
+            # match with the whole side so both sides of "A vs B" stay aligned.
+            if side_norm in matched_phrases:
+                candidates = [
+                    item
+                    for item in candidates
+                    if not (item[1] != side_norm and f" {item[1]} " in f" {side_norm} ")
+                ]
+                continue
+            fuzzy = _fuzzy_category_match(side, categorical_features, data)
+            if fuzzy is None:
+                continue
+            candidates = [
+                item
+                for item in candidates
+                if not (item[1] != side_norm and f" {item[1]} " in f" {side_norm} ")
+            ]
+            cols, named_values = fuzzy
+            for col, value in named_values.items():
+                resolved[(side_norm, col)] = value
+            pos = padded.find(f" {side_norm} ")
+            if pos < 0:
+                pos = question.lower().find(side.lower())
+            candidates.append((pos, side_norm, cols))
+    candidates.sort(key=lambda item: item[0])
+
+    def _value_for(col: str, phrase: str) -> Any:
+        if (phrase, col) in resolved:
+            return resolved[(phrase, col)]
+        return _actual_category_value(data, col, phrase)
+
+    order = {str(col): index for index, col in enumerate(data.columns)}
+    pair_groups: dict[tuple[str, ...], list[tuple[int, str, list[str]]]] = {}
+    for item in candidates:
+        _pos, _phrase, feature_cols = item
+        if len(feature_cols) == 1:
+            overrides[feature_cols[0]] = _value_for(feature_cols[0], item[1])
+        else:
+            key = tuple(sorted(feature_cols, key=lambda col: order.get(col, 0)))
+            pair_groups.setdefault(key, []).append(item)
+    for key, items in pair_groups.items():
+        if len(items) < 2:
+            continue
+        for col, (_pos, phrase, _cols) in zip(key, items):
+            if col not in overrides:
+                overrides[col] = _value_for(col, phrase)
+    return overrides
+
+
+def _overrides_mask(data: pd.DataFrame, overrides: dict[str, Any]) -> pd.Series:
+    if not overrides:
+        return pd.Series(True, index=data.index)
+    conditions = [Condition(col, "=", value) for col, value in overrides.items() if col in data.columns]
+    mask = _apply_conditions(data, conditions) if conditions else pd.Series(True, index=data.index)
+    return mask if mask is not None else pd.Series(False, index=data.index)
+
+
+def _prediction_feature_frame(frame: pd.DataFrame, features: list[str], numeric: set[str]) -> pd.DataFrame:
+    work = frame.reindex(columns=features).copy()
+    for col in features:
+        if col in numeric:
+            work[col] = pd.to_numeric(work[col], errors="coerce")
+        else:
+            work[col] = work[col].map(
+                lambda value: None if value is None or (isinstance(value, float) and pd.isna(value)) else str(value)
+            )
+    return work
+
+
+def _prediction_data_fingerprint(data: pd.DataFrame, columns: list[str]) -> int:
+    try:
+        present = [col for col in columns if col in data.columns]
+        return int(pd.util.hash_pandas_object(data[present].astype(str), index=False).sum())
+    except Exception:
+        return len(data) * 100_003 + len(columns)
+
+
+def _fit_prediction_fallback(
+    data: pd.DataFrame,
+    target: str,
+    task_type: str,
+    features: list[str],
+) -> Any:
+    """Fit a quick model using only features available for the requested prediction."""
+    from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+    from sklearn.pipeline import Pipeline
+
+    from .modeling import _build_preprocessor
+
+    key = (
+        target,
+        task_type,
+        tuple(features),
+        _prediction_data_fingerprint(data, features + [target]),
+    )
+    if key in _PREDICTION_PIPELINE_CACHE:
+        return _PREDICTION_PIPELINE_CACHE[key]
+    train = data.loc[data[target].notna(), features + [target]].copy()
+    numeric = {col for col in features if pd.api.types.is_numeric_dtype(data[col])}
+    categorical = [col for col in features if col not in numeric]
+    numeric_list = [col for col in features if col in numeric]
+    work = _prediction_feature_frame(train, features, numeric)
+    if task_type == "classification":
+        y = train[target].astype(str)
+        model = RandomForestClassifier(
+            n_estimators=200,
+            random_state=42,
+            class_weight="balanced_subsample",
+            min_samples_leaf=2,
+            n_jobs=1,
+        )
+    else:
+        y = pd.to_numeric(train[target], errors="coerce")
+        valid = y.notna()
+        work = work.loc[valid]
+        y = y.loc[valid].astype(float)
+        model = RandomForestRegressor(
+            n_estimators=200,
+            random_state=42,
+            min_samples_leaf=2,
+            n_jobs=1,
+        )
+    if len(work) < 4:
+        raise ValueError(f"not enough rows with a known `{target}` value to train a prediction model")
+    pipeline = Pipeline(
+        [("prep", _build_preprocessor(numeric_list, categorical, len(work))), ("model", model)]
+    )
+    pipeline.fit(work, y)
+    if len(_PREDICTION_PIPELINE_CACHE) > 24:
+        _PREDICTION_PIPELINE_CACHE.clear()
+    _PREDICTION_PIPELINE_CACHE[key] = pipeline
+    return pipeline
+
+
+def _prediction_answer(
+    question: str,
+    data: pd.DataFrame,
+    profile: DatasetProfile,
+    info: dict[str, Any] | None,
+    modeling: ModelingResult | None,
+    base_variants: list[tuple[str, str]],
+    variants: list[tuple[str, str]],
+    numeric_cols: set[str],
+    aliases: list[tuple[str, str]],
+) -> QAAnswer | None:
+    """Answer prediction requests offline with the trained pipeline (or a leakage-safe fallback)."""
+    if not _is_prediction_request(question):
+        return None
+    if modeling is None or info is None:
+        return None
+    ql = question.lower()
+
+    # Which target? Default is the analysis target; a named numeric measure
+    # ("predict homeGoals for ...") trains a quick regression model for that column.
+    target = info["name"]
+    requested_measures = [col for col in _measure_columns(question, numeric_cols, variants) if col in data.columns]
+    # Only switch targets when the measure is what is being predicted ("predict homeGoals
+    # for ..."), not when it is an input ("what if pHome is 0.5 for ...").
+    for candidate in requested_measures:
+        if candidate == target:
+            continue
+        names = sorted({v for v, c in variants if c == candidate}, key=len, reverse=True)
+        if any(
+            re.search(
+                rf"\b(?:predict|forecast|estimate|what will|what would)\s+(?:the\s+)?"
+                rf"(?:value\s+of\s+|number\s+of\s+)?{re.escape(name)}\b",
+                ql,
+            )
+            for name in names
+        ):
+            target = candidate
+            break
+    if target not in data.columns:
+        return None
+    target_is_numeric = pd.api.types.is_numeric_dtype(data[target]) and profile.column(target) is not None and profile.column(target).role == "numeric"
+    if target == modeling.target:
+        task_type = modeling.task_type
+    else:
+        task_type = "regression" if target_is_numeric else "classification"
+    if task_type == "classification":
+        target_series = data[target].dropna().astype(str)
+        if target_series.nunique() < 2 or target_series.nunique() > 50:
+            return None
+
+    feature_set = {f for f in modeling.features if f in data.columns and f != target}
+    overrides = _extract_prediction_overrides(
+        question, data, profile, base_variants, numeric_cols, feature_set, target
+    )
+
+    # Features that are entirely blank on unplayed/unresolved rows cannot be used
+    # for those predictions (typical example: post-match columns such as goals).
+    blank_mask = data[target].isna()
+    unavailable: set[str] = set()
+    if blank_mask.any():
+        blank_rows = data.loc[blank_mask]
+        unavailable = {f for f in feature_set if blank_rows[f].isna().all()}
+    available = [f for f in modeling.features if f in feature_set and f not in unavailable]
+
+    all_intent = bool(
+        re.search(
+            r"\b(all|every|each|future|upcoming|fixtures|matches|games|next|list|table|forecast|"
+            r"results|predictions|winner|champions?|league title)\b",
+            ql,
+        )
+    )
+    singular = bool(
+        re.search(
+            r"\b(?:a|an|one|single)\s+(?:future|upcoming)?\s*(?:fixture|match|game|row|order|record|entry)\b",
+            ql,
+        )
+    )
+    if singular:
+        all_intent = False
+    if not overrides:
+        # No specific row named: predict all unresolved rows, or just the next one
+        # when the question asks for a single future fixture/match/order.
+        all_intent = not singular
+    singular_fallback = singular and not overrides
+
+    mask = _overrides_mask(data, overrides)
+    unresolved = data[target].isna()
+    synthesized = False
+    rows: pd.DataFrame
+    if all_intent:
+        candidate_rows = data.loc[mask & (unresolved if unresolved.any() else pd.Series(True, index=data.index))]
+        if candidate_rows.empty:
+            candidate_rows = data.loc[mask]
+        if candidate_rows.empty and overrides:
+            candidate_rows = data.loc[mask]
+        if candidate_rows.empty:
+            synth = {
+                col: (data[col].dropna().mode().iloc[0] if not data[col].dropna().empty else None)
+                for col in available
+                if col not in numeric_cols
+            }
+            for col in available:
+                if col in numeric_cols:
+                    synth[col] = pd.to_numeric(data[col], errors="coerce").median()
+            synth.update(overrides)
+            candidate_rows = pd.DataFrame([synth])
+            synthesized = True
+        rows = candidate_rows
+    else:
+        future_rows = data.loc[mask & unresolved] if unresolved.any() else data.iloc[0:0]
+        matching_rows = data.loc[mask]
+        if not future_rows.empty:
+            rows = future_rows.head(1)
+        elif not matching_rows.empty:
+            rows = matching_rows.tail(1)
+        else:
+            synth = {}
+            for col in available:
+                if col in numeric_cols:
+                    value = pd.to_numeric(data[col], errors="coerce").median()
+                else:
+                    non_null = data[col].dropna()
+                    value = non_null.mode().iloc[0] if not non_null.empty else None
+                synth[col] = value
+            synth.update(overrides)
+            rows = pd.DataFrame([synth])
+            synthesized = True
+
+    # Apply explicit overrides on top of the reference row.
+    for col, value in overrides.items():
+        if col in rows.columns:
+            rows = rows.copy()
+            rows[col] = value
+        elif col in available:
+            rows = rows.copy()
+            rows[col] = value
+
+    numeric_features = {col for col in available if pd.api.types.is_numeric_dtype(data[col])}
+    model_kind = "analysis"
+    if unavailable or task_type != modeling.task_type or target != modeling.target:
+        try:
+            pipeline = _fit_prediction_fallback(data, target, task_type, available)
+        except Exception as exc:  # noqa: BLE001
+            return QAAnswer(
+                question=question,
+                answer=(
+                    f"I couldn't train a prediction model for `{target}` on the available columns "
+                    f"({str(exc)[:120]})."
+                ),
+                kind="help",
+            )
+        model_kind = "fallback"
+    else:
+        pipeline = getattr(modeling, "fitted_pipeline", None)
+        if pipeline is None:
+            return None
+
+    try:
+        features_frame = _prediction_feature_frame(rows, available, numeric_features)
+        predictions = pipeline.predict(features_frame)
+        classes: list[str] | None = None
+        probabilities: np.ndarray | None = None
+        if task_type == "classification" and hasattr(pipeline, "predict_proba"):
+            probabilities = np.asarray(pipeline.predict_proba(features_frame))
+            classes = [str(c) for c in getattr(pipeline, "classes_", info.get("classes") or [])]
+    except Exception as exc:  # noqa: BLE001
+        return QAAnswer(
+            question=question,
+            answer=f"The prediction model could not score that request: {str(exc)[:160]}",
+            kind="help",
+        )
+
+    # Context columns for the table: first few dataset columns plus any overridden ones.
+    context_cols: list[str] = []
+    for raw_col in data.columns:
+        col = str(raw_col)
+        if col == target or col not in rows.columns:
+            continue
+        if len(context_cols) < 4 or col in overrides:
+            if col not in context_cols:
+                context_cols.append(col)
+    table_frame = rows.reindex(columns=context_cols).copy().reset_index(drop=True) if context_cols else pd.DataFrame(index=range(len(rows)))
+    if synthesized:
+        for col in context_cols:
+            if col not in table_frame.columns:
+                table_frame[col] = np.nan
+    if task_type == "classification" and probabilities is not None and classes is not None:
+        table_frame["prediction"] = [str(p) for p in predictions]
+        for index, cls in enumerate(classes):
+            table_frame[f"p({cls})"] = np.round(probabilities[:, index], 3)
+        if len(rows) == 1:
+            row_probs = probabilities[0]
+            best_index = int(np.argmax(row_probs))
+            predicted = str(predictions[0])
+            prob_text = ", ".join(
+                f"`{cls}` {100.0 * float(row_probs[i]):.1f}%" for i, cls in enumerate(classes)
+            )
+            answer = (
+                f"Predicted `{target}`: **{predicted}** (highest probability {100.0 * float(row_probs[best_index]):.1f}%). "
+                f"Class probabilities: {prob_text}."
+            )
+        else:
+            counts = pd.Series([str(p) for p in predictions]).value_counts()
+            summary = ", ".join(f"`{cls}` {int(count)}" for cls, count in counts.items())
+            answer = f"Predicted `{target}` for **{len(rows):,}** rows. Most common: {summary}."
+    else:
+        numeric_predictions = [float(p) for p in predictions]
+        table_frame["prediction"] = np.round(numeric_predictions, 3)
+        if len(rows) == 1:
+            answer = f"Predicted `{target}`: **{numeric_predictions[0]:,.3f}**."
+        else:
+            values = pd.Series(numeric_predictions)
+            answer = (
+                f"Predicted `{target}` for **{len(rows):,}** rows: mean **{values.mean():,.3f}**, "
+                f"min {values.min():,.3f}, max {values.max():,.3f}."
+            )
+
+    notes: list[str] = []
+    if model_kind == "analysis":
+        notes.append(f"Model: {modeling.best_model or 'fitted pipeline'} trained on `{target}`.")
+    else:
+        notes.append(
+            f"Model: quick Random Forest trained on `{target}` using only the columns available for prediction."
+        )
+    if unavailable:
+        notes.append(
+            "Excluded columns that are blank for all unresolved rows: "
+            + ", ".join(f"`{col}`" for col in sorted(unavailable))
+            + "."
+        )
+    if synthesized:
+        notes.append(
+            "No complete row matched the values you named, so missing features were filled with column "
+            "medians/typical values."
+        )
+    if singular_fallback:
+        notes.append("No specific row was named, so the next unresolved row was used.")
+    if overrides:
+        notes.append(
+            "Request values: " + ", ".join(f"`{col}` = `{value}`" for col, value in overrides.items()) + "."
+        )
+    if re.search(r"\b(who will win|who wins|winner|champions?|league title)\b", ql) and len(rows) > 1:
+        notes.append(
+            "This predicts individual rows; an overall winner or champion needs a full standings simulation."
+        )
+    return QAAnswer(
+        question=question,
+        answer=answer,
+        kind="prediction",
+        table=_records(table_frame),
+        rows_matched=len(rows),
+        note=" ".join(notes) or None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1827,6 +3380,11 @@ def _rules_answer(
     flag_aliases = _flag_aliases(sorted(columns), data, profile, value_words)
     variants = list(base_variants) + list(aliases) + flag_aliases
 
+    # 0. "show rows with missing X" listings (before the general quality summary)
+    missing_listing = _missing_rows_answer(q, data, profile, variants)
+    if missing_listing is not None:
+        return missing_listing
+
     # 1. Data quality / structure questions
     if _m(ql, r"\b(missing|nulls?|null|empty|blank|nan|duplicat\w*|quality|dirty|wrong|issues?|problems?)\b"):
         return _quality_answer(q, profile)
@@ -1838,8 +3396,34 @@ def _rules_answer(
     ):
         return _schema_answer(q, profile)
 
-    # 2b. Row listings: "top 10 customers by monthly_charges where ...", "sorted by ..."
+    # 2a. Meta questions: target, summary, date range
+    if _m(ql, r"\b(what|which)\b.*\b(target|outcome|label)\b.*\b(predict|predicted|predicting|model|models|column)\b") or _m(
+        ql, r"\bwhat is the target\b|\bwhat's the target\b|\bwhich column is (?:the )?target\b"
+    ):
+        return _target_answer(q, info, modeling)
+    if _m(ql, r"\b(summar\w+|overview|what is this dataset about|what's this dataset about|what is the data about|dataset description)\b"):
+        return _summary_answer(q, profile, info, modeling)
+    if _m(ql, r"\b(date range|date span|time range|time span|period covered|earliest and latest|start and end date|first and last date)\b"):
+        date_answer = _date_range_answer(q, data, base_variants)
+        if date_answer is not None:
+            return date_answer
+
+    # 2a-bis. Prediction requests ("predict result for A vs B", "what if pHome is 0.5 ...").
+    prediction = _prediction_answer(
+        q, data, profile, info, modeling, base_variants, variants, numeric_cols, aliases
+    )
+    if prediction is not None:
+        return prediction
+
+    # Grouped question? Computed once and reused by the checks below.
+    group_col = _detect_group_column(q, variants, profile, info, columns)
+
+    # 2b. Row listings: "top 10 customers by monthly_charges where ...", "sorted by ...".
+    # "top 5 home teams by home goals" names a group column before "by", so it is a
+    # grouped comparison (handled in step 6), not a row listing.
     listing = _parse_listing(q, variants, numeric_cols)
+    if listing is not None and group_col is not None and _m(ql, r"\b(top|bottom)\s+\d+\b"):
+        listing = None
     if listing is not None:
         _sort_col, _asc, _n, cleaned = listing
         listing_conditions: list[Condition] | None = None
@@ -1851,26 +3435,89 @@ def _rules_answer(
             listing_conditions = parsed
         return _listing_answer(q, data, listing_conditions, listing)
 
-    # 2c. Distribution / histogram of a numeric column ("plot the distribution of X")
-    if _m(ql, r"\b(distribution|histogram|hist|spread|density)\b"):
+    # 2b-bis. Future/unresolved rows ("show future fixtures").
+    future_listing = _future_rows_answer(q, data, profile, info, variants, numeric_cols)
+    if future_listing is not None:
+        return future_listing
+
+    # 2c. Distribution / histogram of a numeric column ("plot the distribution of X"),
+    #     optionally split by a group ("histogram of X by league") or restricted to
+    #     matching values ("histogram of X for la-liga").
+    pie_numeric = (
+        _wants_pie(q)
+        and not _m(ql, r"\b(average|avg|mean|median|sum|total|by|per|each|rate|percentage|share)\b")
+        and _find_column(q, variants, allowed=numeric_cols) is not None
+    )
+    if _m(ql, r"\b(distribution|histogram|hist|spread|density)\b") or pie_numeric:
         col = _find_column(q, variants, allowed=numeric_cols)
         if col is None and info is not None and info["task"] == "regression" and info["name"] in numeric_cols:
             col = info["name"]
         if col is not None:
-            values = pd.to_numeric(data[col], errors="coerce").dropna().astype(float)
-            if len(values):
-                text = (
-                    f"Distribution of `{col}` across {len(values):,} non-missing rows: "
-                    f"mean {_num(values.mean())}, median {_num(values.median())}, "
-                    f"min {_num(values.min())}, max {_num(values.max())}."
-                )
-                note = "Chart generated locally from the data." if _wants_chart(q) else None
-                return QAAnswer(question=q, answer=text, kind="stat", rows_matched=len(values), note=note)
+            series = pd.to_numeric(data[col], errors="coerce")
+            if group_col is not None and group_col != col and group_col in data.columns:
+                work = pd.DataFrame({col: series, group_col: data[group_col]}).dropna()
+                if len(work):
+                    stats = (
+                        work.groupby(group_col)[col]
+                        .agg(rows="size", mean="mean", median="median", std="std", min="min", max="max")
+                        .reset_index()
+                    )
+                    total_groups = len(stats)
+                    stats = stats.sort_values("rows", ascending=False).head(15)
+                    stats["rows"] = stats["rows"].astype(int)
+                    for stat_col in stats.columns:
+                        if pd.api.types.is_float_dtype(stats[stat_col]):
+                            stats[stat_col] = stats[stat_col].round(3)
+                    top_row = stats.sort_values("mean", ascending=False).iloc[0]
+                    text = (
+                        f"Distribution of `{col}` by `{group_col}` across {len(work):,} non-missing rows. "
+                        f"Highest mean: **{top_row[group_col]}** with **{_num(top_row['mean'])}** "
+                        f"(median {_num(top_row['median'])} from {int(top_row['rows']):,} rows)."
+                    )
+                    return QAAnswer(
+                        question=q,
+                        answer=text,
+                        kind="group",
+                        table=_records(stats),
+                        rows_matched=len(work),
+                        note=_group_note(len(stats), total_groups, None),
+                    )
+            else:
+                filters = _value_matches(q, data, profile, base_variants, numeric_cols)
+                mask: pd.Series | None = None
+                cond_text = ""
+                if filters:
+                    mask, cond_text = _value_condition_mask(data, filters)
+                values = (series[mask] if mask is not None else series).dropna().astype(float)
+                if len(values):
+                    scope = f" where {cond_text}" if cond_text else ""
+                    text = (
+                        f"Distribution of `{col}` across {len(values):,} non-missing rows{scope}: "
+                        f"mean {_num(values.mean())}, median {_num(values.median())}, "
+                        f"min {_num(values.min())}, max {_num(values.max())}."
+                    )
+                    if cond_text:
+                        text += f" ({int(mask.sum()):,} rows match, out of {len(data):,} total.)" if mask is not None else ""
+                    if pie_numeric:
+                        text += " A pie chart needs categorical values, so this shows the distribution instead."
+                    note = f"Filter applied: {cond_text}." if cond_text else None
+                    return QAAnswer(
+                        question=q,
+                        answer=text,
+                        kind="filter" if cond_text else "stat",
+                        rows_matched=len(values),
+                        note=note,
+                    )
+                if cond_text:
+                    return QAAnswer(
+                        question=q,
+                        answer=f"No rows where {cond_text} have numeric `{col}` values.",
+                        kind="filter",
+                        rows_matched=0,
+                        note=f"Filter applied: {cond_text}.",
+                    )
 
-    # Grouped question? Computed once and reused by the checks below.
-    group_col = _detect_group_column(q, variants, profile, info, columns)
-
-    # 3. Overall target distribution
+    # 3. Overall target distribution (optionally filtered by implicit category values)
     if info is not None and info["name"] in columns:
         mentions_target = _find_column(q, variants, allowed={info["name"]}) is not None
         clause_present = _FILTER_CLAUSE_RE.search(q) is not None
@@ -1880,6 +3527,11 @@ def _rules_answer(
             ql,
             r"\b(distribut\w*|breakdown|split|balance|imbalanced?|percent\w*|share|proportion|"
             r"how many|count|value counts?|overall)\b",
+        )
+        chart_subject = _m(
+            ql,
+            r"\b(distribut\w*|breakdown|pie(?:\s+chart)?|bar(?:\s+chart)?|barplot|countplot|chart|plot)\s+"
+            r"(?:of|for|showing|show)\b|\bdistribution\b",
         )
         # An overall distribution must not silently ignore a category value in the
         # question ("what percentage of Two year customers churn?"); class values
@@ -1893,14 +3545,19 @@ def _rules_answer(
             if mentions_target and not clause_present
             else []
         )
-        if (
-            mentions_target
-            and not clause_present
-            and not value_filters
-            and group_col is None
-            and (rate_words or (dist_words and not agg_words))
-        ):
-            return _distribution_answer(q, data, info)
+        target_dist_intent = rate_words or ((dist_words or chart_subject) and not agg_words)
+        if mentions_target and not clause_present and group_col is None and target_dist_intent and not agg_words:
+            if value_filters:
+                # Rate questions on a filtered subset ("churn rate in Month-to-month",
+                # "what percentage of Plus customers renewed?") are handled by the
+                # implicit-value rate logic (single class share, or a breakdown for
+                # multi-class targets). Distribution/chart wording gets the breakdown.
+                if not rate_words:
+                    filtered_dist = _filtered_target_distribution_answer(q, data, info, value_filters)
+                    if filtered_dist is not None:
+                        return filtered_dist
+            else:
+                return _distribution_answer(q, data, info)
 
     # 4. Drivers / feature importance
     if _m(
@@ -1938,6 +3595,12 @@ def _rules_answer(
         if filtered is not None:
             return filtered
 
+    # 5a. Boolean-flag shares/listings ("what percentage were correct?", "show incorrect rows",
+    #     "modelPick accuracy") before implicit target-class handling.
+    flag_answer = _flag_metric_answer(q, data, profile, variants, group_col, info)
+    if flag_answer is not None:
+        return flag_answer
+
     # 5b. Aggregate / count / list / rate filtered by category values mentioned without "where":
     #     "How many home goals does la-liga have?", "how many matches did Real Madrid play?"
     implicit_answer = _implicit_value_answer(
@@ -1952,12 +3615,30 @@ def _rules_answer(
         if grouped is not None:
             return grouped
 
-    # 7. Overall statistics on one numeric column
-    agg = _detect_agg(ql)
+    # 6b. Direct comparison of two numeric columns ("compare home and away goals")
     numeric_cols = {c.name for c in profile.columns if c.role == "numeric"} & columns
+    if _m(ql, r"\b(compare|comparison|versus|vs\.?|against|difference between)\b"):
+        # Merge full-name matches with shared-alias matches: "compare home and away
+        # goals" finds "away goals" directly, and the "goals" alias adds "homeGoals".
+        comp_measures: list[str] = []
+        for col in _find_columns_in_order(q, base_variants, allowed=numeric_cols) + _find_columns_in_order(
+            q, list(aliases), allowed=numeric_cols
+        ):
+            if col not in comp_measures:
+                comp_measures.append(col)
+        if len(comp_measures) >= 2:
+            compared = _compare_measures_answer(q, data, comp_measures)
+            if compared is not None:
+                return compared
+
+    # 7. Overall statistics on numeric columns (several columns named by one alias such
+    #    as "goals" are summed row-wise, e.g. "average number of goals per match").
+    agg = _detect_agg(ql)
     if agg in _STAT_AGGS:
-        col = _find_column(q, variants, allowed=numeric_cols)
-        if col is None and info is not None and info["task"] == "regression" and info["name"] in numeric_cols:
+        measures = [
+            col for col in _measure_columns(q, numeric_cols, base_variants, aliases) if col in numeric_cols
+        ]
+        if not measures and info is not None and info["task"] == "regression" and info["name"] in numeric_cols:
             # Only fall back to the target for overall statistics; when the question
             # names a category value ("total revenue for north") an unfiltered
             # overall number would be misleading.
@@ -1966,9 +3647,28 @@ def _rules_answer(
                 for _, cols in _value_matches(q, data, profile, base_variants, numeric_cols)
             )
             if not has_value_filter:
-                col = info["name"]
-        if col is not None:
-            return _stat_answer(q, data, col, agg)
+                measures = [info["name"]]
+        # "which match has the highest pHome?" asks for the single row, not the max value.
+        if (
+            measures
+            and _m(ql, r"\b(?:which|what)\s+(?!(?:is|are|was|were|does|do|did|will|would|can|could|should)\b)")
+            and _m(
+                ql,
+                r"\b(?:has|had|have|contains?|shows?|recorded)\b.*\b"
+                r"(?:highest|largest|max(?:imum)?|most|greatest|lowest|smallest|min(?:imum)?|least|fewest)\b",
+            )
+            and not _m(ql, r"\b(average|avg|mean|median|rate|rates|percentage|percent|share|proportion|count|counts|number of|per|each)\b")
+        ):
+            ascending = bool(_m(ql, r"\b(lowest|smallest|min(?:imum)?|least|fewest)\b"))
+            extreme = _extreme_row_answer(q, data, measures, ascending)
+            if extreme is not None:
+                return extreme
+        if len(measures) >= 2:
+            combined_answer = _combined_measure_answer(q, data, measures, agg)
+            if combined_answer is not None:
+                return combined_answer
+        if len(measures) == 1:
+            return _stat_answer(q, data, measures[0], agg)
 
     # 8. "How many ..." / counts
     if _m(ql, r"\b(how many|number of|count of|count the)\b"):
@@ -1996,6 +3696,9 @@ def _rules_answer(
                     f"(out of {len(data):,} rows)."
                 )
             return QAAnswer(question=q, answer=text, kind="overview")
+        entity_answer = _distinct_entity_answer(q, data, profile)
+        if entity_answer is not None:
+            return entity_answer
         return QAAnswer(
             question=q,
             answer=f"The dataset has **{len(data):,}** rows and {len(data.columns)} columns.",
@@ -2037,11 +3740,12 @@ def _rules_answer(
             kind=_HELP_KIND,
         )
 
-    # 10. Value counts / most common values of a column
-    if _m(ql, r"\b(most common|frequent|value counts?|top values?|unique values?)\b"):
+    # 10. Value counts / most or least common values of a column
+    least_common = bool(_m(ql, r"\b(least common|least frequent|rarest|uncommon(?:est)?|infrequent)\b"))
+    if least_common or _m(ql, r"\b(most common|frequent|value counts?|top values?|unique values?)\b"):
         col = _find_column(q, variants)
         if col is not None:
-            return _counts_answer(q, data, col)
+            return _counts_answer(q, data, col, least=least_common)
 
     # 10. A bare column name: "what is churn?" / "tell me about monthly_charges"
     col = _find_column(q, variants)
@@ -2216,7 +3920,10 @@ def ask(
         charts = _rule_charts(data, profile, q, rules, info)
         if charts:
             chart_note = "Chart generated locally from the data (offline, no LLM used)."
-            note = f"{rules.note} {chart_note}" if rules.note else chart_note
+            if rules.note and "chart generated locally" in rules.note.lower():
+                note = rules.note if "offline" in rules.note.lower() else f"{rules.note} (offline, no LLM used)."
+            else:
+                note = f"{rules.note} {chart_note}" if rules.note else chart_note
             rules = replace(rules, charts=charts, note=note)
 
     # 1. The user prefers generated answers for every question.
@@ -2241,6 +3948,14 @@ def ask(
 
     # 2. Recognised question: answer instantly with the rule engine (plus a chart if asked).
     if rules_ok and rules is not None:
+        # Predictions can use the LLM's fitted-model code when the user has an LLM
+        # configured; if generation fails, the offline prediction is returned.
+        if rules.kind == "prediction" and llm is not None:
+            generated = _generative_answer(
+                data, profile, q, modeling=modeling, target=target, llm=llm, history=history
+            )
+            if generated is not None and generated.kind != _HELP_KIND:
+                return generated
         return rules
 
     # 3. Unrecognised question: let the LLM write and run analysis code when configured.
@@ -2268,8 +3983,19 @@ def example_questions(profile: DatasetProfile, task: TaskSpec | None = None) -> 
     numerics = [c for c in profile.columns if c.role == "numeric" and c.name != target]
     examples: list[str] = []
 
-    if categoricals and numerics:
-        cat = categoricals[0]
+    # Prefer a low-cardinality categorical column to group by (a date or ID-like
+    # column with dozens/hundreds of distinct values makes unreadable groups).
+    group_cats = sorted(
+        categoricals,
+        key=lambda c: (
+            0 if 3 <= c.unique_count <= 12 else 1 if c.unique_count == 2 else 2,
+            c.unique_count,
+            c.missing_pct,
+        ),
+    )
+    cat = group_cats[0] if group_cats else None
+
+    if cat is not None and numerics:
         if target_profile is not None and target_profile.role == "categorical":
             examples.append(f"Plot {target} rate by {cat.name}")
         else:
@@ -2283,12 +4009,10 @@ def example_questions(profile: DatasetProfile, task: TaskSpec | None = None) -> 
     if target and target_profile is not None and target_profile.role == "categorical":
         examples.append(f"What drives {target}?")
 
-    if categoricals and numerics:
-        cat = categoricals[0]
+    if cat is not None and numerics:
         examples.append(f"Top 5 {cat.name} by average {numerics[0].name}")
 
-    if categoricals and categoricals[0].top_values:
-        cat = categoricals[0]
+    if cat is not None and cat.top_values:
         examples.append(f"Show rows where {cat.name} = {cat.top_values[0]['value']}")
 
     if target_profile is not None and target_profile.role == "categorical" and target_profile.top_values:
