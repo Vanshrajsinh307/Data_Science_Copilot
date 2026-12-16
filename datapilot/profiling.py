@@ -20,6 +20,21 @@ ID_NAMES = {"id", "uuid", "index", "unnamed: 0"}
 DATE_HINTS = ("date", "time", "_at", "timestamp", "dob")
 
 
+@dataclass
+class ColumnProfile:
+    """Everything DataPilot knows about a single column."""
+
+    name: str
+    role: str  # "numeric" | "categorical" | "datetime" | "text" | "id"
+    dtype: str
+    missing_count: int
+    missing_pct: float
+    unique_count: int
+    samples: list[Any] = field(default_factory=list)
+    stats: dict[str, float | None] = field(default_factory=dict)
+    top_values: list[dict[str, Any]] = field(default_factory=list)
+
+
 def _round(value: Any, digits: int = 3) -> float | None:
     """Convert a value to a JSON-friendly rounded float, or None if not finite."""
     try:
