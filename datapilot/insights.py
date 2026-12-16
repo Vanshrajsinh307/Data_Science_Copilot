@@ -449,18 +449,20 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     return parsed
 
 
-def _call_llm(config: LLMConfig, facts: dict[str, Any]) -> Report:
+def chat_completion(
+    config: LLMConfig, system: str, user: str, *, timeout: float | None = None
+) -> str:
+    """Call an OpenAI-compatible chat-completions endpoint and return the reply text.
+
+    Shared by the report generator and the question-answering module.
+    """
     url = config.base_url.rstrip("/") + "/chat/completions"
     body = {
         "model": config.model,
         "temperature": 0.2,
         "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": "Write the report from these computed facts (JSON):\n"
-                + json.dumps(facts, ensure_ascii=False, default=str),
-            },
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
         ],
     }
     request = urllib.request.Request(
@@ -473,7 +475,7 @@ def _call_llm(config: LLMConfig, facts: dict[str, Any]) -> Report:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=config.timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout or config.timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         # Surface the provider's own error message (e.g. bad key, unknown model)
@@ -493,6 +495,14 @@ def _call_llm(config: LLMConfig, facts: dict[str, Any]) -> Report:
         raise RuntimeError("the LLM response did not contain a message") from None
     if not isinstance(content, str):
         raise RuntimeError("the LLM response content was not text")
+    return content
+
+
+def _call_llm(config: LLMConfig, facts: dict[str, Any]) -> Report:
+    user = "Write the report from these computed facts (JSON):\n" + json.dumps(
+        facts, ensure_ascii=False, default=str
+    )
+    content = chat_completion(config, _SYSTEM_PROMPT, user)
     parsed = _parse_json_object(content)
 
     def _string_list(value: Any, limit: int) -> list[str]:

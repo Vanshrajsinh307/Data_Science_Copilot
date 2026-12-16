@@ -25,10 +25,13 @@ from datapilot import (  # noqa: E402
     AnalysisResult,
     Report,
     analyze_dataframe,
+    ask,
+    example_questions,
     generate_report,
     llm_config_from_env,
 )
 from datapilot.insights import LLMConfig  # noqa: E402
+from datapilot.qa import QAAnswer  # noqa: E402
 
 SAMPLE_DIR = Path(__file__).resolve().parent / "sample_data"
 SAMPLE_FILES = {
@@ -387,7 +390,8 @@ def _render_landing(df_loaded: bool, analysis_error: str | None) -> None:
     <li><b>Load data</b> — pick a synthetic sample or upload a CSV in the sidebar.</li>
     <li><b>Confirm the target</b> — auto-detect suggests the column to predict; override it if you like.</li>
     <li><b>Analyze</b> — DataPilot profiles, trains, compares and explains in one pass.</li>
-    <li><b>Read the report</b> — explore the tabs, then download the Markdown report or the raw JSON.</li>
+    <li><b>Explore</b> — read the report and charts, then download the Markdown report or the raw JSON.</li>
+    <li><b>Ask questions</b> — open <b>Ask DataPilot</b> to ask about filters, averages, rates or drivers in plain English.</li>
   </ol>
 </div>
 """,
@@ -717,6 +721,111 @@ def _render_report_tab(
         )
 
 
+def _render_ask_tab(
+    result: AnalysisResult,
+    df: pd.DataFrame,
+    signature: str,
+    cfg: LLMConfig | None,
+) -> None:
+    profile, modeling, target = result.profile, result.modeling, result.task.target
+    history_key = f"ask_history::{signature}"
+    history: list[QAAnswer] = st.session_state.setdefault(history_key, [])
+
+    st.markdown("#### Ask anything about this dataset")
+    if cfg is not None:
+        st.caption(
+            "Counts, filters, averages, rates, grouped comparisons and drivers of the target are "
+            "answered instantly by the rule-based engine, computed straight from the CSV. "
+            "Anything else is sent to the configured LLM with a compact facts sheet (no raw data "
+            "beyond a 5-row sample)."
+        )
+        prefer_llm = st.toggle(
+            f"Let the LLM ({cfg.model}) answer every question",
+            value=False,
+            key=f"ask_llm::{signature}",
+            help="Off: recognised questions are answered instantly by rules and only the rest go "
+            "to the LLM. On: every question goes to the LLM, with the rule-based result (if any) "
+            "passed along as a computed hint.",
+        )
+    else:
+        prefer_llm = False
+        st.caption(
+            "Counts, filters, averages, rates, grouped comparisons and drivers of the target are "
+            "answered instantly by the rule-based engine, computed straight from the CSV. "
+            "Questions it doesn't recognise need an LLM — set the LLM environment variables "
+            "(see README) and restart the app; otherwise you'll get a list of supported questions."
+        )
+
+    examples = example_questions(profile, result.task)
+    clicked_example: str | None = None
+    if examples:
+        st.markdown("**Try one of these:**")
+        columns = st.columns(len(examples))
+        for column, example in zip(columns, examples):
+            with column:
+                if st.button(example, key=f"ask_example::{signature}::{example}", width="stretch"):
+                    clicked_example = example
+
+    with st.form(key=f"ask_form::{signature}", clear_on_submit=True, border=False):
+        question = st.text_input(
+            "Your question",
+            key=f"ask_input::{signature}",
+            placeholder="e.g. What is the average monthly_charges where churn = Yes?",
+            label_visibility="collapsed",
+        )
+        submitted = st.form_submit_button("Ask", type="primary")
+
+    pending: list[str] = []
+    if clicked_example:
+        pending.append(clicked_example)
+    if submitted and question and question.strip():
+        pending.append(question.strip())
+
+    for asked in pending:
+        with st.spinner("Asking DataPilot…"):
+            try:
+                answer = ask(
+                    df,
+                    profile,
+                    asked,
+                    modeling=modeling,
+                    target=target,
+                    llm=cfg,
+                    prefer_llm=prefer_llm,
+                )
+            except Exception as exc:  # noqa: BLE001 - never crash the page
+                answer = QAAnswer(
+                    question=asked,
+                    answer=f"Sorry, something went wrong while answering that: {str(exc)[:200]}",
+                    kind="help",
+                )
+        history.append(answer)
+
+    if not history:
+        st.info("No questions yet. Type one above or pick a suggestion.")
+    for item in history:
+        with st.chat_message("user"):
+            st.markdown(item.question)
+        with st.chat_message("assistant", avatar="🧭"):
+            st.markdown(item.answer)
+            if item.table:
+                st.dataframe(pd.DataFrame(item.table), hide_index=True, width="stretch")
+            if item.source == "llm":
+                st.caption(
+                    f"Answered by `{item.model}` (LLM), grounded in the computed facts. "
+                    "LLM text can be wrong — check the numbers against the table."
+                )
+            else:
+                st.caption("Answered instantly by the rule-based engine (no LLM used).")
+            if item.note:
+                st.caption(item.note)
+
+    if history:
+        if st.button("Clear conversation", key=f"ask_clear::{signature}"):
+            st.session_state[history_key] = []
+            st.rerun()
+
+
 def _render_results(
     result: AnalysisResult,
     df: pd.DataFrame,
@@ -732,8 +841,8 @@ def _render_results(
         )
 
     _render_header(result, dataset_name)
-    tab_overview, tab_profile, tab_models, tab_report = st.tabs(
-        ["📊 Overview", "🧾 Data profile", "🧪 Models", "✨ AI report"]
+    tab_overview, tab_profile, tab_models, tab_ask, tab_report = st.tabs(
+        ["📊 Overview", "🧾 Data profile", "🧪 Models", "💬 Ask DataPilot", "✨ AI report"]
     )
     with tab_overview:
         _render_overview(result, df)
@@ -741,6 +850,8 @@ def _render_results(
         _render_profile_tab(result, df, signature)
     with tab_models:
         _render_models_tab(result)
+    with tab_ask:
+        _render_ask_tab(result, df, signature, cfg)
     with tab_report:
         _render_report_tab(result, dataset_name, signature, cfg)
 

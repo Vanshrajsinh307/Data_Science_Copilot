@@ -14,7 +14,7 @@ from .profiling import DatasetProfile, coerce_datetime_columns, profile_datafram
 from .task import AUTO_TARGET, NO_TARGET, TaskSpec, detect_task
 
 
-def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Strip whitespace from headers and make duplicate names unique."""
     out = df.copy()
     counts: dict[str, int] = {}
@@ -65,7 +65,7 @@ def analyze_dataframe(
     if df.empty or df.shape[1] == 0:
         raise ValueError("The dataset is empty. Upload a CSV with at least one row and one column.")
 
-    clean = _normalize_columns(df)
+    clean = normalize_columns(df)
     coerced, converted = coerce_datetime_columns(clean)
     profile = profile_dataframe(coerced, converted)
     task = detect_task(coerced, profile, target)

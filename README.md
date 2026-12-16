@@ -13,6 +13,7 @@
 - **Real machine learning.** It trains a baseline plus Logistic Regression / Ridge, Random Forest and Gradient Boosting inside a preprocessing pipeline, compares them with cross-validation, and checks the winner on a held-out test set.
 - **Explanations, not just numbers.** It produces feature importance, a confusion matrix (classification), train-vs-test overfitting checks, and plain-language definitions of every metric.
 - **Generative AI report (optional).** By default the report is written by a deterministic template from the computed facts. If you configure an OpenAI-compatible LLM, it can rewrite the same facts into a natural report.
+- **Ask DataPilot.** A chat-style tab lets you ask your own questions about the CSV — *"What is the churn rate where contract_type = Two year?"*, *"Top 5 locations by average price"*, *"What drives churn?"*. Counts, filters, averages, grouped comparisons and feature importance are answered instantly by a rule-based engine computed straight from the data; anything it doesn't recognise goes to the configured LLM (when available).
 - **Clean export.** Download the report as Markdown or the full result as JSON.
 
 ### Honest scope
@@ -52,8 +53,9 @@ Open the URL Streamlit prints (usually <http://localhost:8501>).
 1. In the sidebar, keep **Sample → Customer churn** (or pick another sample / upload your own CSV).
 2. Leave **Prediction target** on *Auto-detect target* (or choose a column yourself).
 3. Press **Analyze dataset**.
-4. Explore the tabs: **Overview**, **Data profile**, **Models**, **AI report**.
-5. Download the Markdown report or the JSON results from the **AI report** tab.
+4. Explore the tabs: **Overview**, **Data profile**, **Models**, **Ask DataPilot**, **AI report**.
+5. In **Ask DataPilot**, type a question or click one of the suggested questions for your dataset.
+6. Download the Markdown report or the JSON results from the **AI report** tab.
 
 ### Built-in sample datasets
 
@@ -120,6 +122,36 @@ It prints `SUCCESS` with the generated headline, or `FALLBACK` with the provider
 
 ---
 
+## Ask DataPilot (your own questions)
+
+Open the **💬 Ask DataPilot** tab after an analysis and type a question, or click one of the suggested questions for the current dataset. Example questions:
+
+| What you want | Example question | Answer source |
+| --- | --- | --- |
+| Total size | `How many rows are there?` · `What columns are there?` | Rules |
+| Target balance | `What percentage of churn is Yes?` | Rules |
+| Filtered count | `How many rows where churn = Yes and contract_type = Two year?` | Rules |
+| Filtered average | `What is the average monthly_charges where churn = Yes?` | Rules |
+| Filtered rate | `What is the churn rate where support_calls > 3?` | Rules |
+| Group comparison | `What is the churn rate by contract_type?` · `Top 5 locations by average price` · `which contract_type has the lowest churn rate?` | Rules |
+| Group counts | `How many rows for each is_senior?` | Rules |
+| Correlation | `What is the correlation between tenure_months and monthly_charges?` | Rules |
+| Drivers of the target | `What drives churn?` | Rules (uses the trained model's feature importances) |
+| Data quality | `Which columns have missing values?` · `Are there duplicate rows?` | Rules |
+| Anything else | `How do I improve accuracy for churn?` | LLM (if configured) — otherwise you get a list of supported questions |
+
+How it works:
+
+- **Rule-based engine (always available, offline).** Understands questions written in plain English: it matches your column names (case-insensitive, singular/plural tolerant), operators (`=`, `!=`, `>`, `>=`, `<`, `<=`), `and`/comma-separated conditions, aggregations (`average`, `median`, `sum`, `min`, `max`, `std`), grouping words (`by`, `per`, `for each`, `which <column> has the highest…`) and superlatives (`top 5`, `lowest`, `highest`). It computes the answer directly from the CSV with pandas and shows a small result table under the answer. No data leaves your machine.
+- **LLM layer (optional).** When the LLM variables are set, questions the rules don't recognise are sent to the LLM together with a compact facts sheet: column schema and statistics, the model summary, the rule engine's computed answer/table (if there was one), and a **5-row sample**. The raw dataset is not sent. If the LLM call fails, DataPilot falls back to the rule answer or the help list and says why.
+- **Toggle: "Let the LLM answer every question".** Off (default) = rules first, LLM only for the rest. On = every question goes to the LLM, with the rule engine's result passed along as a computed hint.
+
+Tips:
+
+- Use the exact column names from the **Data profile** tab. Column names with spaces work too, and you can drop the underscores (`contract type` matches `contract_type`).
+- Text values are matched case-insensitively (`yes` = `Yes`); numeric comparisons work on numeric columns.
+- Conversations are kept per dataset for the current browser session; use **Clear conversation** to reset.
+
 ## How it works
 
 ```
@@ -175,6 +207,7 @@ Data Science Copilot/
 │   ├── task.py                # Target detection, classification vs regression
 │   ├── modeling.py            # Preprocessing, training, comparison, explanations
 │   ├── insights.py            # Template report + optional LLM layer
+│   ├── qa.py                  # "Ask DataPilot" rule-based Q&A + LLM fallback
 │   └── pipeline.py            # analyze_dataframe() orchestration
 ├── sample_data/               # Bundled datasets (2 synthetic + iris)
 ├── scripts/make_sample_data.py
@@ -189,11 +222,16 @@ Want to use the engine without the UI?
 
 ```python
 import pandas as pd
-from datapilot import analyze_dataframe
+from datapilot import analyze_dataframe, ask
 
-result = analyze_dataframe(pd.read_csv("sample_data/customer_churn.csv"))
+df = pd.read_csv("sample_data/customer_churn.csv")
+result = analyze_dataframe(df)
 print(result.report.to_markdown())
 print(result.modeling.best_model, result.modeling.best().test_metrics)
+
+answer = ask(df, result.profile, "What is the churn rate where contract_type = Two year?",
+             modeling=result.modeling, target=result.task.target)
+print(answer.answer)   # -> Among the 128 matching rows ... 9.4% have churn = Yes
 ```
 
 ---
@@ -204,7 +242,7 @@ print(result.modeling.best_model, result.modeling.best().test_metrics)
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-The suite covers profiling, task detection, model training/explanation, the end-to-end pipeline, the template report and LLM fallback, and Streamlit UI flows via `streamlit.testing.v1.AppTest` (42 tests total).
+The suite covers profiling, task detection, model training/explanation, the end-to-end pipeline, the template report and LLM fallback, the Ask DataPilot rule engine and its LLM layer, and Streamlit UI flows via `streamlit.testing.v1.AppTest` (69 tests total).
 
 ---
 
