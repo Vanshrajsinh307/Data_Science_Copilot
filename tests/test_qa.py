@@ -271,6 +271,125 @@ def test_example_questions_include_chart_and_listing() -> None:
     assert "What drives churn?" in examples
 
 
+# ---------------------------------------------------------------------------
+# Camel-case columns and filters by a category value ("la-liga")
+# ---------------------------------------------------------------------------
+
+def _football_frame() -> pd.DataFrame:
+    rows = [
+        ("la-liga", "Alaves", "Getafe", 3, 0, "home"),
+        ("la-liga", "Sevilla", "Rayo Vallecano", 2, 1, "home"),
+        ("la-liga", "Santander", "Villarreal", 2, 2, "draw"),
+        ("la-liga", "Espanyol", "Levante", 3, 0, "home"),
+        ("la-liga", "Depor", "Elche", 1, 1, "draw"),
+        ("la-liga", "Atletico", "Malaga", 2, 0, "home"),
+        ("la-liga", "Rayo Vallecano", "Alaves", 1, 1, "draw"),
+        ("ligue-1", "Marseille", "Strasbourg", 4, 0, "home"),
+        ("premier-league", "Arsenal", "Coventry", 3, 0, "home"),
+        ("la-liga", "Betis", "Sociedad", 1, 0, "home"),
+        ("premier-league", "Hull", "Man United", 2, 0, "home"),
+        ("la-liga", "Bilbao", "Sevilla", 1, 3, "away"),
+        ("la-liga", "Real Madrid", "Rayo Vallecano", 4, 1, "home"),
+        ("la-liga", "Espanyol", "Real Madrid", 1, 2, "away"),
+        ("la-liga", "Barcelona", "Sociedad", None, None, None),
+        ("la-liga", "Bilbao", "Betis", None, None, None),
+    ]
+    frame = pd.DataFrame(rows, columns=["league", "home", "away", "homeGoals", "awayGoals", "result"])
+    frame["pHome"] = 0.4
+    frame["pDraw"] = 0.3
+    frame["pAway"] = 0.3
+    return frame
+
+
+def _football_bundle():
+    if "football" not in _CACHE:
+        frame = _football_frame()
+        _CACHE["football"] = (frame, analyze_dataframe(frame))
+    return _CACHE["football"]
+
+
+def test_how_many_measure_for_league_value() -> None:
+    answer = _ask(_football_bundle(), "how many home goals does la-liga have ?")
+    assert answer.kind == "filter"
+    assert answer.source == "rules"
+    assert answer.rows_matched == 13
+    assert "21.000" in answer.answer
+    assert "`homeGoals`" in answer.answer and "`league` = 'la-liga'" in answer.answer
+    assert answer.table and len(answer.table) == 10
+
+
+def test_measure_for_league_value_other_phrasings() -> None:
+    for question in (
+        "how many home goals in la-liga?",
+        "total home goals for la-liga",
+        "how many home goals where league = la-liga",
+        "sum of homeGoals where league = la-liga",
+    ):
+        answer = _ask(_football_bundle(), question)
+        assert "21.000" in answer.answer, question
+        assert answer.rows_matched == 13, question
+
+    away = _ask(_football_bundle(), "how many away goals does la-liga have?")
+    assert "11.000" in away.answer
+    assert away.rows_matched == 13
+
+    average = _ask(_football_bundle(), "what is the average homeGoals in la-liga?")
+    assert "1.909" in average.answer
+    assert average.rows_matched == 13
+
+
+def test_team_measure_and_total_questions() -> None:
+    home = _ask(_football_bundle(), "how many home goals did Real Madrid score?")
+    assert home.rows_matched == 1
+    assert "4.000" in home.answer
+    assert "`home` = 'Real Madrid'" in home.answer
+
+    total = _ask(_football_bundle(), "how many goals did Real Madrid score?")
+    assert total.rows_matched == 2
+    assert "6.000" in total.answer  # 4 at home + 2 away
+
+    other_league = _ask(_football_bundle(), "how many home goals does premier-league have?")
+    assert "5.000" in other_league.answer
+    assert other_league.rows_matched == 2
+
+
+def test_implicit_value_count_and_listing() -> None:
+    count = _ask(_football_bundle(), "how many matches does la-liga have?")
+    assert count.kind == "filter"
+    assert count.rows_matched == 13
+    assert "**13**" in count.answer
+
+    team = _ask(_football_bundle(), "how many matches did Real Madrid play?")
+    assert team.rows_matched == 2
+    assert "`home` = 'Real Madrid'" in team.answer and "`away` = 'Real Madrid'" in team.answer
+
+    listing = _ask(_football_bundle(), "show la-liga matches")
+    assert listing.kind == "list"
+    assert listing.rows_matched == 13
+    assert listing.table and len(listing.table) == 13
+    assert all(row["league"] == "la-liga" for row in listing.table)
+
+
+def test_grouped_sum_with_camelcase_measure() -> None:
+    answer = _ask(_football_bundle(), "total home goals by league")
+    assert answer.kind == "group"
+    assert answer.table
+    top = answer.table[0]
+    assert top["league"] == "la-liga"
+    assert top["sum homeGoals"] == 21.0
+
+    most = _ask(_football_bundle(), "which league has the most homeGoals?")
+    assert most.kind == "group"
+    assert "la-liga" in most.answer and "21.000" in most.answer
+
+
+def test_chart_of_summed_measure_uses_sum_column() -> None:
+    answer = _ask(_football_bundle(), "plot total home goals by league")
+    assert answer.kind == "group"
+    assert len(answer.charts) == 1
+    assert answer.charts[0].startswith(b"\x89PNG\r\n\x1a\n")
+
+
 # Module-level cached bundles (fixtures are function-scoped by default; these keep tests fast).
 _CACHE: dict[str, tuple[pd.DataFrame, object]] = {}
 
