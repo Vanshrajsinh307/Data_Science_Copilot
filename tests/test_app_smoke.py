@@ -82,6 +82,62 @@ def test_ask_tab_suggestion_button_asks_question() -> None:
     assert "contract_type" in history[0].answer
 
 
+def test_ask_tab_suggestion_button_generates_a_chart_offline() -> None:
+    at = AppTest.from_file(APP, default_timeout=180).run()
+    _button(at, "Analyze dataset").click().run()
+    assert not at.exception
+
+    chart_buttons = [b for b in at.button if b.label.startswith("Plot ")]
+    assert chart_buttons, "a chart suggestion button should be rendered"
+    chart_buttons[0].click().run()
+
+    assert not at.exception
+    history = at.session_state["ask_history::sample:customer_churn.csv"]
+    assert len(history) == 1
+    assert history[0].source == "rules"
+    assert len(history[0].charts) == 1
+    assert history[0].charts[0].startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_ask_tab_renders_llm_generated_chart_and_code(monkeypatch) -> None:
+    import json
+
+    import datapilot.generative as generative
+
+    code = (
+        "import matplotlib.pyplot as plt\n"
+        "rates = df.groupby('contract_type')['churn'].apply(lambda s: (s == 'Yes').mean() * 100)\n"
+        "fig, ax = plt.subplots(figsize=(6, 3))\n"
+        "ax.bar(rates.index, rates.values)\n"
+        "ax.set_title('Churn rate by contract type')\n"
+    )
+    monkeypatch.setenv("DATAPILOT_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("DATAPILOT_LLM_MODEL", "demo-model")
+    monkeypatch.setenv("DATAPILOT_LLM_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setattr(
+        generative,
+        "chat_completion",
+        lambda *a, **k: json.dumps({"explanation": "Charts churn rate by contract type.", "code": code}),
+    )
+
+    at = AppTest.from_file(APP, default_timeout=180).run()
+    _button(at, "Analyze dataset").click().run()
+    assert not at.exception
+
+    text_inputs = [ti for ti in at.text_input if (ti.key or "").startswith("ask_input::")]
+    text_inputs[0].set_value("create a new column tenure_years = tenure_months / 12")
+    _submit(at, "Ask").click()
+    at.run()
+
+    assert not at.exception
+    history = at.session_state["ask_history::sample:customer_churn.csv"]
+    assert len(history) == 1
+    assert history[0].source == "llm"
+    assert history[0].model == "demo-model"
+    assert len(history[0].charts) == 1
+    assert any("groupby('contract_type')" in block.value for block in at.code)
+
+
 def test_explore_only_flow() -> None:
     at = AppTest.from_file(APP, default_timeout=180).run()
     at.selectbox[1].set_value("Explore only (no modelling)").run()

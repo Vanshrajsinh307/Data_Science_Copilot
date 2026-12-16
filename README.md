@@ -13,7 +13,7 @@
 - **Real machine learning.** It trains a baseline plus Logistic Regression / Ridge, Random Forest and Gradient Boosting inside a preprocessing pipeline, compares them with cross-validation, and checks the winner on a held-out test set.
 - **Explanations, not just numbers.** It produces feature importance, a confusion matrix (classification), train-vs-test overfitting checks, and plain-language definitions of every metric.
 - **Generative AI report (optional).** By default the report is written by a deterministic template from the computed facts. If you configure an OpenAI-compatible LLM, it can rewrite the same facts into a natural report.
-- **Ask DataPilot.** A chat-style tab lets you ask your own questions about the CSV — *"What is the churn rate where contract_type = Two year?"*, *"Top 5 locations by average price"*, *"What drives churn?"*. Counts, filters, averages, grouped comparisons and feature importance are answered instantly by a rule-based engine computed straight from the data; anything it doesn't recognise goes to the configured LLM (when available).
+- **Ask DataPilot.** A chat-style tab lets you ask your own questions and *generate* what you ask for — charts (*"Plot churn rate by contract_type"*), top-N lists (*"Show the top 10 customers by monthly_charges where churn = Yes"*), derived columns, grouped summaries or a prediction from the trained model. Counts, filters, charts, listings and feature importance are answered instantly by a rule-based engine computed straight from the data; anything else goes to the configured LLM, which writes Python code that DataPilot runs locally and shows as a chart/table with the code viewable.
 - **Clean export.** Download the report as Markdown or the full result as JSON.
 
 ### Honest scope
@@ -54,7 +54,7 @@ Open the URL Streamlit prints (usually <http://localhost:8501>).
 2. Leave **Prediction target** on *Auto-detect target* (or choose a column yourself).
 3. Press **Analyze dataset**.
 4. Explore the tabs: **Overview**, **Data profile**, **Models**, **Ask DataPilot**, **AI report**.
-5. In **Ask DataPilot**, type a question or click one of the suggested questions for your dataset.
+5. In **Ask DataPilot**, type a request (e.g. a question, *"Plot churn rate by contract_type"*, *"Show the top 10 rows by monthly_charges"*) or click one of the suggested requests for your dataset.
 6. Download the Markdown report or the JSON results from the **AI report** tab.
 
 ### Built-in sample datasets
@@ -122,11 +122,11 @@ It prints `SUCCESS` with the generated headline, or `FALLBACK` with the provider
 
 ---
 
-## Ask DataPilot (your own questions)
+## Ask DataPilot (ask for what you want — and get it generated)
 
-Open the **💬 Ask DataPilot** tab after an analysis and type a question, or click one of the suggested questions for the current dataset. Example questions:
+Open the **💬 Ask DataPilot** tab after an analysis and type a request, or click one of the suggested requests for the current dataset. DataPilot doesn't just answer in prose — it **generates the chart, table or prediction you asked for**.
 
-| What you want | Example question | Answer source |
+| What you want | Example request | How it is produced |
 | --- | --- | --- |
 | Total size | `How many rows are there?` · `What columns are there?` | Rules |
 | Target balance | `What percentage of churn is Yes?` | Rules |
@@ -135,21 +135,34 @@ Open the **💬 Ask DataPilot** tab after an analysis and type a question, or cl
 | Filtered rate | `What is the churn rate where support_calls > 3?` | Rules |
 | Group comparison | `What is the churn rate by contract_type?` · `Top 5 locations by average price` · `which contract_type has the lowest churn rate?` | Rules |
 | Group counts | `How many rows for each is_senior?` | Rules |
+| Chart | `Plot churn rate by contract_type` · `generate a chart of average monthly charges by contract type` | Rules + local matplotlib chart (offline) |
+| Distribution | `plot the distribution of monthly_charges` | Rules + local histogram (offline) |
+| Top-N / sorted rows | `Show the top 10 customers by monthly_charges where churn = Yes` · `list customers with support_calls >= 5 sorted by monthly_charges` | Rules (offline table) |
 | Correlation | `What is the correlation between tenure_months and monthly_charges?` | Rules |
 | Drivers of the target | `What drives churn?` | Rules (uses the trained model's feature importances) |
 | Data quality | `Which columns have missing values?` · `Are there duplicate rows?` | Rules |
-| Anything else | `How do I improve accuracy for churn?` | LLM (if configured) — otherwise you get a list of supported questions |
+| Derived column, custom chart, multi-step analysis | `create a new column tenure_years = tenure_months / 12` | LLM writes Python, DataPilot runs it locally |
+| Prediction for one row | `predict churn for a customer with tenure 5, monthly charges 90, month-to-month` | LLM writes code that calls the trained model, DataPilot runs it locally |
+| Conceptual question | `How do I improve accuracy for churn?` | LLM plain-text answer (if configured) |
+| Anything else with no LLM | `…` | Help list of supported requests + how to enable the LLM |
 
-How it works:
+How it works — three layers:
 
-- **Rule-based engine (always available, offline).** Understands questions written in plain English: it matches your column names (case-insensitive, singular/plural tolerant), operators (`=`, `!=`, `>`, `>=`, `<`, `<=`), `and`/comma-separated conditions, aggregations (`average`, `median`, `sum`, `min`, `max`, `std`), grouping words (`by`, `per`, `for each`, `which <column> has the highest…`) and superlatives (`top 5`, `lowest`, `highest`). It computes the answer directly from the CSV with pandas and shows a small result table under the answer. No data leaves your machine.
-- **LLM layer (optional).** When the LLM variables are set, questions the rules don't recognise are sent to the LLM together with a compact facts sheet: column schema and statistics, the model summary, the rule engine's computed answer/table (if there was one), and a **5-row sample**. The raw dataset is not sent. If the LLM call fails, DataPilot falls back to the rule answer or the help list and says why.
-- **Toggle: "Let the LLM answer every question".** Off (default) = rules first, LLM only for the rest. On = every question goes to the LLM, with the rule engine's result passed along as a computed hint.
+- **Rule-based engine (always available, offline).** Understands requests written in plain English: it matches your column names (case-insensitive, singular/plural tolerant), operators (`=`, `!=`, `>`, `>=`, `<`, `<=`), `and`/comma-separated conditions, aggregations (`average`, `median`, `sum`, `min`, `max`, `std`), grouping words (`by`, `per`, `for each`, `which <column> has the highest…`), superlatives (`top 5`, `lowest`, `highest`), row listings (`top 10 … by <column>`, `sorted by <column>`) and chart words (`plot`, `chart`, `histogram`, `distribution`, `visualise`, …). It computes the answer directly from the CSV with pandas, and when you asked for a chart it draws a matplotlib PNG from that computed result. No data leaves your machine.
+- **Generative layer (optional LLM).** When the LLM variables are set, requests the rules can't handle are sent to the LLM with the dataset schema/stats and the trained-model summary (not the raw rows). The LLM replies with JSON: a short plain-English explanation plus **Python code**. DataPilot runs that code locally against the real dataframe in a restricted namespace (`df`, `pd`, `np`, `plt`, the trained `model`, `target`, `classes` are available) and shows the resulting chart(s) and a table (from the `result` variable), with the generated code in a collapsible **Generated code** panel. If the code raises an error, the error is sent back to the LLM once for an automatic repair. To make a prediction, the generated code calls `model.predict()` / `model.predict_proba()` on a row built from the feature columns. Only the schema/stats summary goes to the LLM, but the generated code runs on your machine — see the security note below.
+- **Toggle: "Let the LLM generate every answer".** Off (default) = rules first, LLM only for the rest. On = every request goes to the LLM (the rule engine's result, if any, is passed along as context).
+- **When the LLM call fails** (bad key, timeout, empty reply, code that still fails after repair) DataPilot says why in a note, shows the generated code with the error if code was produced, and falls back to the rule-based answer or the help list.
+
+Security note for the generative layer:
+
+- Generated code is checked against a block-list before running (no `os`, `sys`, `subprocess`, `open`, `exec`/`eval`, `savefig`, `read_csv`/`to_csv`, dunder attributes, …), runs with a restricted set of built-ins and only allow-listed imports (`math`, `datetime`, `re`, `json`, `collections`, `itertools`, `statistics`, `decimal`, `fractions`, `pandas`, `numpy`, `matplotlib`, `sklearn`, `scipy`), and is stopped if it takes longer than 25 seconds.
+- That is **not a hardened sandbox** — it is meant for a local, single-user app with an LLM provider you trust. Never run it as a public service or point it at an untrusted/self-hosted model endpoint.
 
 Tips:
 
 - Use the exact column names from the **Data profile** tab. Column names with spaces work too, and you can drop the underscores (`contract type` matches `contract_type`).
 - Text values are matched case-insensitively (`yes` = `Yes`); numeric comparisons work on numeric columns.
+- For follow-ups, the generative layer receives the last few questions/answers/code as context (e.g. *"plot churn rate by contract_type"* then *"make it horizontal"*).
 - Conversations are kept per dataset for the current browser session; use **Clear conversation** to reset.
 
 ## How it works
@@ -207,7 +220,8 @@ Data Science Copilot/
 │   ├── task.py                # Target detection, classification vs regression
 │   ├── modeling.py            # Preprocessing, training, comparison, explanations
 │   ├── insights.py            # Template report + optional LLM layer
-│   ├── qa.py                  # "Ask DataPilot" rule-based Q&A + LLM fallback
+│   ├── qa.py                  # "Ask DataPilot" rule engine, offline charts/lists, routing
+│   ├── generative.py          # LLM writes Python → restricted local execution → chart/table
 │   └── pipeline.py            # analyze_dataframe() orchestration
 ├── sample_data/               # Bundled datasets (2 synthetic + iris)
 ├── scripts/make_sample_data.py
@@ -242,7 +256,7 @@ print(answer.answer)   # -> Among the 128 matching rows ... 9.4% have churn = Ye
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-The suite covers profiling, task detection, model training/explanation, the end-to-end pipeline, the template report and LLM fallback, the Ask DataPilot rule engine and its LLM layer, and Streamlit UI flows via `streamlit.testing.v1.AppTest` (69 tests total).
+The suite covers profiling, task detection, model training/explanation, the end-to-end pipeline, the template report and LLM fallback, the Ask DataPilot rule engine (including offline charts, row listings and distributions), the generative layer (fake-LLM tests for code generation, chart capture, repair retry, forbidden code, model predictions, history and fallbacks) and Streamlit UI flows via `streamlit.testing.v1.AppTest` (86 tests total). The live LLM call itself is only exercised when you run the app or `scripts/check_llm.py` with your own key.
 
 ---
 
@@ -261,5 +275,5 @@ Planned improvements, roughly in order:
 
 ## Notes
 
-- Everything in the repo can be run locally; no data is uploaded anywhere by DataPilot itself. When an LLM report is requested, only the computed summary facts (not the raw dataset) are sent to the configured LLM endpoint.
+- Everything in the repo can be run locally; no data is uploaded anywhere by DataPilot itself. When an LLM is requested, only the computed summary facts, column schema/statistics or your question (not the raw dataset rows) are sent to the configured LLM endpoint. In the Ask tab's generative layer, the LLM returns code which DataPilot executes locally on your data; see the security note in that section.
 - Found a bug or want to suggest a feature? Open an issue on the repository.

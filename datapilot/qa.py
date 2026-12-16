@@ -1,44 +1,45 @@
 """Ask DataPilot: natural-language questions about a dataset.
 
-Two layers:
+Three layers:
 
 1. **Rule-based engine (always available, offline).** Parses common questions —
-   filters, averages/medians/ratios, group-bys and rates, value counts,
-   feature importance, data-quality checks — and computes the answer directly
-   with pandas. Nothing leaves the machine.
-2. **Optional LLM layer.** Any question the rules cannot handle (or every
-   question, when the user prefers it) is sent to an OpenAI-compatible chat
-   endpoint together with a compact facts sheet (schema, statistics, model
-   summary, computed answer if any, and a 5-row sample). When no LLM is
-   configured, DataPilot explains what kinds of questions it can answer.
+   filters, averages/medians/ratios, group-bys and rates, top-N listings,
+   charts, value counts, feature importance, data-quality checks — and computes
+   the answer directly with pandas. Nothing leaves the machine.
+2. **Generative layer (optional LLM).** Questions the rules cannot handle (or
+   every question, when the user prefers it) are turned by the LLM into
+   Python/pandas/matplotlib code that DataPilot executes locally on the real
+   dataset, returning generated tables and charts (see ``generative.py``).
+3. **Offline help.** Without an LLM, unrecognised questions get a list of
+   supported question patterns.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
-import pandas as pd
-from pandas.api.types import is_numeric_dtype
+import matplotlib
 
-from .insights import LLMConfig, chat_completion, llm_config_from_env
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from pandas.api.types import is_numeric_dtype  # noqa: E402
+
+from .insights import LLMConfig, llm_config_from_env
 from .modeling import ModelingResult
 from .pipeline import normalize_columns
 from .profiling import DatasetProfile
 from .task import TaskSpec
 
 _HELP_KIND = "help"
-_QA_SYSTEM_PROMPT = (
-    "You are DataPilot's question-answering assistant for one tabular dataset. "
-    "Answer the user's question using ONLY the facts in the JSON provided. "
-    "Rules: never invent numbers, column names or category values; quote figures as given; "
-    "if the facts do not contain what is needed, say briefly what is missing or what analysis "
-    "would be needed instead of guessing; if 'computed_answer' is present it was calculated "
-    "directly from the data, so treat it as reliable and explain it naturally; 'sample_rows' "
-    "is only a 5-row preview and must never be used to compute statistics; be concise, use "
-    "short markdown."
+_CHART_WORDS = (
+    r"\b(plot|plots|chart|charts|graph|graphs|visuali[sz]e|visuali[sz]ation|histogram|hist|"
+    r"distribution|distributions|scatter|barplot|bar plot|pie chart|line chart|heatmap|draw)\b"
 )
 
 
@@ -46,15 +47,21 @@ _QA_SYSTEM_PROMPT = (
 class QAAnswer:
     question: str
     answer: str
-    kind: str = "help"  # filter | group | stat | quality | schema | drivers | target | overview | help | llm
+    # filter | group | stat | quality | schema | drivers | target | overview | list | code | llm | help
+    kind: str = "help"
     source: str = "rules"  # "rules" | "llm"
     model: str | None = None
     table: list[dict[str, Any]] | None = None
     rows_matched: int | None = None
     note: str | None = None
+    code: str | None = None  # Python code that produced a generated answer
+    charts: list[bytes] = field(default_factory=list, repr=False)  # PNG images
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        charts = data.pop("charts", []) or []
+        data["chart_count"] = len(charts)
+        return data
 
 
 @dataclass
@@ -850,6 +857,306 @@ def _counts_answer(question: str, data: pd.DataFrame, col: str) -> QAAnswer:
 
 
 # ---------------------------------------------------------------------------
+# Row listings ("top N ... by <column>", "sorted by <column>")
+# ---------------------------------------------------------------------------
+
+_LISTING_TAIL = r"(?=\s+(?:where|with|having|if|whose|for)\b|[?.!]*\s*$)"
+
+
+def _parse_listing(
+    question: str,
+    variants: list[tuple[str, str]],
+    numeric_cols: set[str],
+) -> tuple[str, bool, int, str] | None:
+    """Detect a row-listing request; return (sort_col, ascending, n, cleaned_question)."""
+    q = question.strip().rstrip("?.! ")
+    ql = q.lower()
+    if not re.search(r"\b(top|bottom|first|last|sorted|order(?:ed)?\s+by|list)\b", ql):
+        return None
+
+    # "top 10 customers by monthly_charges where ..."
+    top_match = re.search(
+        r"\b(top|bottom|first|last)\s+(\d+)\s+[\w\s]*?\bby\s+(.+?)" + _LISTING_TAIL,
+        q,
+        flags=re.I,
+    )
+    if top_match:
+        tail = top_match.group(3)
+        # "Top 5 locations by average price" is a grouped comparison, not a row list.
+        if _m(tail, r"\b(average|avg|mean|median|sum|total|std|rate|rates|share|percentage|percent|proportion|count|counts)\b"):
+            return None
+        sort_col = _find_column(tail, variants, allowed=numeric_cols)
+        if sort_col is None:
+            return None
+        asc = top_match.group(1).lower() in ("bottom", "last")
+        n = max(1, min(int(top_match.group(2)), 50))
+        cleaned = (q[: top_match.start()] + q[top_match.end():]).strip()
+        return sort_col, asc, n, cleaned
+
+    # "sorted by monthly_charges [asc|desc]" / "order by ..."
+    sort_match = re.search(
+        r"\b(?:sorted|ordered|order(?:ed)?)\s+by\s+(.+?)" + _LISTING_TAIL,
+        q,
+        flags=re.I,
+    )
+    if sort_match:
+        tail = sort_match.group(1)
+        sort_col = _find_column(tail, variants, allowed=numeric_cols)
+        if sort_col is None:
+            return None
+        asc = not _m(tail, r"\b(desc|descending)\b")
+        count_match = re.search(r"\btop\s+(\d+)\b", ql) or re.search(r"\b(\d+)\s+rows?\b", ql)
+        n = max(1, min(int(count_match.group(1)), 50)) if count_match else 10
+        cleaned = (q[: sort_match.start()] + q[sort_match.end():]).strip()
+        return sort_col, asc, n, cleaned
+    return None
+
+
+def _listing_answer(
+    question: str,
+    data: pd.DataFrame,
+    conditions: list[Condition] | None,
+    listing: tuple[str, bool, int, str],
+) -> QAAnswer | None:
+    sort_col, asc, n, _cleaned = listing
+    if sort_col not in data.columns:
+        return None
+    if conditions:
+        mask = _apply_conditions(data, conditions)
+        if mask is None:
+            return None
+        subset = data.loc[mask]
+    else:
+        subset = data
+    matched = int(len(subset))
+    cond_text = _describe_conditions(conditions) if conditions else None
+    if matched == 0:
+        return QAAnswer(
+            question=question,
+            answer=f"No rows match {cond_text} (out of {len(data):,} rows).",
+            kind="list",
+            rows_matched=0,
+        )
+    key = pd.to_numeric(subset[sort_col], errors="coerce")
+    ordered = (
+        subset.assign(__sort_key=key)
+        .sort_values("__sort_key", ascending=asc, kind="mergesort", na_position="last")
+        .drop(columns="__sort_key")
+    )
+    shown = ordered.head(n)
+    direction = "lowest" if asc else "highest"
+    left = f" matching {cond_text}" if cond_text else ""
+    answer = (
+        f"Showing {len(shown)} row(s){left} with the {direction} `{sort_col}` values "
+        f"(out of {matched:,} matching rows, {len(data):,} total)."
+    )
+    note = f"Filter applied: {cond_text}. " if cond_text else ""
+    note += (
+        f"Sorted by `{sort_col}` {'ascending' if asc else 'descending'}; "
+        f"showing {len(shown)} of {matched:,} row(s)."
+    )
+    return QAAnswer(
+        question=question,
+        answer=answer,
+        kind="list",
+        table=_records(shown),
+        rows_matched=matched,
+        note=note,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Offline charts from rule answers
+# ---------------------------------------------------------------------------
+
+def _wants_chart(text: str) -> bool:
+    return _m(text, _CHART_WORDS)
+
+
+def _short_label(label: Any, limit: int = 22) -> str:
+    text = str(label)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _figure_to_png(figure: Any) -> bytes:
+    buffer = io.BytesIO()
+    figure.tight_layout()
+    figure.savefig(buffer, format="png", dpi=140, bbox_inches="tight")
+    plt.close(figure)
+    return buffer.getvalue()
+
+
+def _value_text(value: float, value_label: str) -> str:
+    if "%" in value_label:
+        return f"{value:.1f}%"
+    if abs(value) >= 1000:
+        return f"{value:,.0f}"
+    if abs(value) >= 10:
+        return f"{value:,.1f}"
+    return f"{value:.2f}"
+
+
+def _style_chart_axes(ax: Any, grid_axis: str) -> None:
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#CBD5E1")
+    ax.spines["bottom"].set_color("#CBD5E1")
+    ax.tick_params(colors="#475569", labelsize=9)
+    ax.grid(axis=grid_axis, color="#E2E8F0", linewidth=0.8)
+    ax.set_axisbelow(True)
+
+
+def _bar_chart_png(labels: list[str], values: list[float], title: str, value_label: str) -> bytes:
+    pairs = list(zip(labels, values))
+    if len(pairs) > 20:
+        pairs = sorted(pairs, key=lambda item: item[1], reverse=True)[:20]
+    labels = [_short_label(label) for label, _ in pairs]
+    values = [float(value) for _, value in pairs]
+    horizontal = len(labels) > 7 or any(len(label) > 12 for label in labels)
+    top = max(values) if values else 1.0
+    top = top if top > 0 else 1.0
+    if horizontal:
+        figure, ax = plt.subplots(figsize=(6.6, max(2.8, 0.4 * len(labels) + 1.1)), dpi=140)
+        bars = ax.barh(labels[::-1], values[::-1], color="#2563EB", height=0.62)
+        for bar, value in zip(bars, values[::-1]):
+            ax.text(
+                bar.get_width() + top * 0.015,
+                bar.get_y() + bar.get_height() / 2,
+                _value_text(value, value_label),
+                va="center",
+                fontsize=8.5,
+                color="#334155",
+            )
+        ax.set_xlim(0, top * 1.24)
+        ax.set_xlabel(value_label, fontsize=9, color="#475569")
+        _style_chart_axes(ax, "x")
+    else:
+        figure, ax = plt.subplots(figsize=(6.6, 3.2), dpi=140)
+        bars = ax.bar(labels, values, color="#2563EB", width=0.62)
+        for bar, value in zip(bars, values):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + top * 0.02,
+                _value_text(value, value_label),
+                ha="center",
+                fontsize=8.5,
+                color="#334155",
+            )
+        ax.set_ylim(0, top * 1.22)
+        ax.set_ylabel(value_label, fontsize=9, color="#475569")
+        _style_chart_axes(ax, "y")
+        if any(len(label) > 6 for label in labels):
+            ax.tick_params(axis="x", rotation=18)
+    ax.set_title(title, fontsize=10.5, color="#0F172A", loc="left", pad=10)
+    return _figure_to_png(figure)
+
+
+def _hist_chart_png(values: pd.Series, column: str) -> bytes:
+    bins = int(min(30, max(8, len(values) ** 0.5)))
+    figure, ax = plt.subplots(figsize=(6.6, 3.0), dpi=140)
+    ax.hist(values, bins=bins, color="#2563EB", edgecolor="white", linewidth=0.7)
+    ax.set_title(
+        f"Distribution of {_short_label(column, 40)}",
+        fontsize=10.5,
+        color="#0F172A",
+        loc="left",
+        pad=10,
+    )
+    ax.set_xlabel(_short_label(column, 40), fontsize=9, color="#475569")
+    ax.set_ylabel("Rows", fontsize=9, color="#475569")
+    _style_chart_axes(ax, "y")
+    return _figure_to_png(figure)
+
+
+def _pick_chart_value_column(frame: pd.DataFrame, question_lower: str) -> tuple[str, str] | None:
+    """Choose which numeric column of a rule-result table to plot."""
+    numeric_cols = [str(c) for c in frame.columns if pd.api.types.is_numeric_dtype(frame[c])]
+    if not numeric_cols:
+        return None
+    if _m(question_lower, _RATE_WORDS):
+        for col in numeric_cols:
+            lowered = col.lower()
+            if any(token in lowered for token in ("rate", "share", "%")):
+                return col, col
+    if _m(question_lower, r"\b(average|avg|mean)\b"):
+        for col in numeric_cols:
+            if col.lower().startswith(("mean", "avg", "average")):
+                return col, col
+    for agg in ("median", "sum", "max", "min", "std"):
+        if _m(question_lower, agg):
+            for col in numeric_cols:
+                if col.lower().startswith(agg):
+                    return col, col
+    if "rows" in numeric_cols:
+        return "rows", "Rows"
+    for col in numeric_cols:
+        lowered = col.lower()
+        if any(token in lowered for token in ("rate", "share", "%")):
+            return col, col
+    return numeric_cols[0], numeric_cols[0]
+
+
+def _rule_charts(
+    data: pd.DataFrame,
+    profile: DatasetProfile,
+    question: str,
+    answer: QAAnswer,
+    info: dict[str, Any] | None,
+) -> list[bytes]:
+    """Build a PNG chart for a rule answer when the user asked to plot/visualise it."""
+    if not _wants_chart(question):
+        return []
+    ql = question.lower()
+    charts: list[bytes] = []
+    try:
+        if answer.table and answer.kind in ("group", "target", "stat"):
+            frame = pd.DataFrame(answer.table)
+            if len(frame) >= 1:
+                label_col = next(
+                    (str(c) for c in frame.columns if not pd.api.types.is_numeric_dtype(frame[c])),
+                    str(frame.columns[0]),
+                )
+                picked = _pick_chart_value_column(frame, ql)
+                if picked is not None:
+                    value_col, value_label = picked
+                    numeric_values = pd.to_numeric(frame[value_col], errors="coerce").fillna(0).tolist()
+                    pairs = [
+                        (str(label), float(value))
+                        for label, value in zip(frame[label_col].tolist(), numeric_values)
+                    ]
+                    if pairs and any(abs(value) > 0 for _, value in pairs):
+                        charts.append(
+                            _bar_chart_png(
+                                [label for label, _ in pairs],
+                                [value for _, value in pairs],
+                                title=f"{value_label} by {label_col}",
+                                value_label=value_label,
+                            )
+                        )
+                        return charts
+        if _m(ql, r"\b(distribution|histogram|hist|spread)\b"):
+            numeric_cols = {c.name for c in profile.columns if c.role == "numeric"} & set(
+                map(str, data.columns)
+            )
+            variants = _column_variants([str(c) for c in data.columns])
+            col = _find_column(question, variants, allowed=numeric_cols)
+            if (
+                col is None
+                and info is not None
+                and info["task"] == "regression"
+                and info["name"] in numeric_cols
+            ):
+                col = info["name"]
+            if col is not None:
+                values = pd.to_numeric(data[col], errors="coerce").dropna().astype(float)
+                if len(values):
+                    charts.append(_hist_chart_png(values, col))
+    except Exception:
+        return charts
+    return charts
+
+
+# ---------------------------------------------------------------------------
 # The rule engine
 # ---------------------------------------------------------------------------
 
@@ -864,6 +1171,7 @@ def _rules_answer(
     q = question.strip()
     ql = q.lower()
     columns = set(map(str, data.columns))
+    numeric_cols = {c.name for c in profile.columns if c.role == "numeric"} & columns
 
     # 1. Data quality / structure questions
     if _m(ql, r"\b(missing|nulls?|null|empty|blank|nan|duplicat\w*|quality|dirty|wrong|issues?|problems?)\b"):
@@ -875,6 +1183,35 @@ def _rules_answer(
         and not _m(ql, r"\bhow many\b")
     ):
         return _schema_answer(q, profile)
+
+    # 2b. Row listings: "top 10 customers by monthly_charges where ...", "sorted by ..."
+    listing = _parse_listing(q, variants, numeric_cols)
+    if listing is not None:
+        _sort_col, _asc, _n, cleaned = listing
+        listing_conditions: list[Condition] | None = None
+        clause = _FILTER_CLAUSE_RE.search(cleaned)
+        if clause:
+            parsed = _parse_conditions(clause.group(1), data, variants)
+            if not parsed:
+                return None
+            listing_conditions = parsed
+        return _listing_answer(q, data, listing_conditions, listing)
+
+    # 2c. Distribution / histogram of a numeric column ("plot the distribution of X")
+    if _m(ql, r"\b(distribution|histogram|hist|spread|density)\b"):
+        col = _find_column(q, variants, allowed=numeric_cols)
+        if col is None and info is not None and info["task"] == "regression" and info["name"] in numeric_cols:
+            col = info["name"]
+        if col is not None:
+            values = pd.to_numeric(data[col], errors="coerce").dropna().astype(float)
+            if len(values):
+                text = (
+                    f"Distribution of `{col}` across {len(values):,} non-missing rows: "
+                    f"mean {_num(values.mean())}, median {_num(values.median())}, "
+                    f"min {_num(values.min())}, max {_num(values.max())}."
+                )
+                note = "Chart generated locally from the data." if _wants_chart(q) else None
+                return QAAnswer(question=q, answer=text, kind="stat", rows_matched=len(values), note=note)
 
     # Grouped question? Computed once and reused by the checks below.
     group_col = _detect_group_column(q, variants, profile, info, columns)
@@ -1041,85 +1378,10 @@ def _rules_answer(
 
 
 # ---------------------------------------------------------------------------
-# Compact facts for the LLM
+# Help text (offline fallback)
 # ---------------------------------------------------------------------------
 
-def _compact_columns(profile: DatasetProfile) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for column in profile.columns:
-        item: dict[str, Any] = {
-            "name": column.name,
-            "role": column.role,
-            "missing_pct": column.missing_pct,
-            "unique": column.unique_count,
-        }
-        if column.stats:
-            item["stats"] = {key: value for key, value in column.stats.items() if value is not None}
-        if column.top_values:
-            item["top_values"] = column.top_values[:5]
-        if column.samples:
-            item["samples"] = column.samples[:3]
-        out.append(item)
-    return out
-
-
-def _build_facts(
-    data: pd.DataFrame,
-    profile: DatasetProfile,
-    modeling: ModelingResult | None,
-    info: dict[str, Any] | None,
-    hint: QAAnswer | None,
-) -> dict[str, Any]:
-    facts: dict[str, Any] = {
-        "dataset": {
-            "rows": int(len(data)),
-            "columns": _compact_columns(profile),
-            "duplicate_rows": profile.duplicate_rows,
-            "warnings": profile.warnings[:12],
-        },
-        "sample_rows": _records(data.head(5)),
-    }
-    if info is not None:
-        facts["target"] = {
-            "name": info["name"],
-            "task": info["task"],
-            "classes": info["classes"],
-            "summary": info["summary"],
-        }
-    if modeling is not None:
-        best = modeling.best()
-        facts["modeling"] = {
-            "task_type": modeling.task_type,
-            "target": modeling.target,
-            "metric": modeling.metric_label,
-            "best_model": modeling.best_model,
-            "n_train": modeling.n_train,
-            "n_test": modeling.n_test,
-            "best_cv_score": best.cv_mean if best else None,
-            "best_test_metrics": best.test_metrics if best else {},
-            "best_train_score": best.train_score if best else None,
-            "top_features": best.importances[:10] if best else [],
-            "all_models": [
-                {
-                    "name": m.name,
-                    "cv_mean": m.cv_mean,
-                    "test_metrics": m.test_metrics,
-                    "error": m.error,
-                }
-                for m in modeling.models
-            ],
-            "notes": modeling.notes,
-        }
-    if hint is not None and hint.kind != _HELP_KIND:
-        facts["computed_answer"] = {
-            "text": hint.answer,
-            "table": (hint.table or [])[:25],
-            "rows_matched": hint.rows_matched,
-        }
-    return facts
-
-
-def _help_text(profile: DatasetProfile, target: str | None = None) -> str:
+def _help_text(profile: DatasetProfile, target: str | None = None, *, llm_available: bool = False) -> str:
     numeric = [c.name for c in profile.columns if c.role == "numeric"][:2]
     categorical = [c.name for c in profile.columns if c.role == "categorical"][:2]
     num = numeric[0] if numeric else "<numeric column>"
@@ -1127,74 +1389,74 @@ def _help_text(profile: DatasetProfile, target: str | None = None) -> str:
     cat_profile = profile.column(cat)
     example_value = cat_profile.top_values[0]["value"] if cat_profile and cat_profile.top_values else "<value>"
     tgt = target or "<target>"
-    return (
-        "I couldn't map that question to a calculation I can compute directly. "
-        "Here are the kinds of questions I can answer from this dataset:\n\n"
-        f"- **Overall:** \"How many rows?\", \"What is the average `{num}`?\", \"What percentage of `{tgt}` is <class>?\"\n"
+    lines = [
+        "I couldn't map that question to something I can generate offline. "
+        "Here are the kinds of requests I can handle from this dataset:",
+        "",
+        f"- **Overall:** \"How many rows?\", \"What is the average `{num}`?\", "
+        f"\"What percentage of `{tgt}` is <class>?\"",
         f"- **Filters:** \"How many rows where `{cat}` = {example_value}?\", "
-        f"\"What is the average `{num}` where `{cat}` = {example_value} and `{num}` > 10?\"\n"
+        f"\"What is the average `{num}` where `{cat}` = {example_value} and `{num}` > 10?\"",
         f"- **Groups:** \"Top 5 `{cat}` by average `{num}`\", \"What is the `{tgt}` rate by `{cat}`?\", "
-        f"\"How many rows for each `{cat}`?\"\n"
-        f"- **Drivers:** \"What drives `{tgt}`?\"\n"
-        "- **Data quality:** \"Which columns have missing values?\", \"Are there duplicate rows?\"\n\n"
-        "Tip: use the exact column names shown in the **Data profile** tab."
-    )
+        f"\"How many rows for each `{cat}`?\"",
+        f"- **Charts:** \"Plot the `{tgt}` rate by `{cat}`\", \"Plot the distribution of `{num}`\"",
+        f"- **Row lists:** \"Show the top 5 rows by `{num}`\", \"List rows where `{cat}` = {example_value} sorted by `{num}`\"",
+        f"- **Drivers:** \"What drives `{tgt}`?\"",
+        "- **Data quality:** \"Which columns have missing values?\", \"Are there duplicate rows?\"",
+        "",
+    ]
+    if llm_available:
+        lines.append(
+            "For anything else, rephrase with the exact column names from the **Data profile** tab — "
+            "the configured LLM will try to write and run the analysis code for it."
+        )
+    else:
+        lines.append(
+            "For free-form requests (custom charts, new columns, predictions for a specific row, etc.), "
+            "connect an LLM: set `DATAPILOT_LLM_API_KEY` and `DATAPILOT_LLM_MODEL` (plus "
+            "`DATAPILOT_LLM_BASE_URL` for providers like OpenRouter) and restart the app."
+        )
+    lines.append("Tip: use the exact column names shown in the **Data profile** tab.")
+    return "\n".join(lines)
 
 
-def _help_answer(question: str, profile: DatasetProfile, target: str | None = None) -> QAAnswer:
-    return QAAnswer(question=question, answer=_help_text(profile, target), kind=_HELP_KIND)
-
-
-def _llm_answer(
-    data: pd.DataFrame,
-    profile: DatasetProfile,
-    modeling: ModelingResult | None,
-    info: dict[str, Any] | None,
-    llm: LLMConfig,
+def _help_answer(
     question: str,
-    hint: QAAnswer | None,
-    target: str | None,
+    profile: DatasetProfile,
+    target: str | None = None,
+    *,
+    llm_available: bool = False,
 ) -> QAAnswer:
-    facts = _build_facts(data, profile, modeling, info, hint)
-    user = (
-        "Question: " + question + "\n\nDataset facts (JSON):\n"
-        + json.dumps(facts, ensure_ascii=False, default=str)
-    )
-    try:
-        reply = chat_completion(llm, _QA_SYSTEM_PROMPT, user, timeout=max(llm.timeout, 60.0))
-    except Exception as exc:  # noqa: BLE001 - fall back gracefully
-        reason = (str(exc) or exc.__class__.__name__)[:160]
-        if hint is not None and hint.kind != _HELP_KIND:
-            fallback = QAAnswer(**hint.to_dict())
-            fallback.note = f"The LLM call failed ({reason}), so this is the rule-based answer."
-            return fallback
-        return QAAnswer(
-            question=question,
-            answer=_help_text(profile, target),
-            kind=_HELP_KIND,
-            note=f"The LLM call failed ({reason}).",
-        )
-    text = (reply or "").strip()
-    if not text:
-        if hint is not None and hint.kind != _HELP_KIND:
-            fallback = QAAnswer(**hint.to_dict())
-            fallback.note = "The LLM returned an empty answer, so this is the rule-based answer."
-            return fallback
-        return QAAnswer(
-            question=question,
-            answer=_help_text(profile, target),
-            kind=_HELP_KIND,
-            note="The LLM returned an empty answer.",
-        )
     return QAAnswer(
         question=question,
-        answer=text,
-        kind="llm",
-        source="llm",
-        model=llm.model,
-        table=(hint.table if hint is not None and hint.kind != _HELP_KIND else None),
-        rows_matched=(hint.rows_matched if hint is not None and hint.kind != _HELP_KIND else None),
-        note=f"Grounding: computed facts for this dataset + 5 sample rows. The computed answer shown below (if any) was produced by the rule engine.",
+        answer=_help_text(profile, target, llm_available=llm_available),
+        kind=_HELP_KIND,
+    )
+
+
+def _generative_answer(
+    data: pd.DataFrame,
+    profile: DatasetProfile,
+    question: str,
+    *,
+    modeling: ModelingResult | None,
+    target: str | None,
+    llm: LLMConfig,
+    history: list[Any] | None,
+    hint_text: str | None = None,
+) -> QAAnswer | None:
+    """Lazily call the generative layer (imported here to avoid a circular import)."""
+    from .generative import generated_answer
+
+    return generated_answer(
+        data,
+        profile,
+        question,
+        modeling=modeling,
+        target=target,
+        llm=llm,
+        history=history,
+        hint_text=hint_text,
     )
 
 
@@ -1212,20 +1474,25 @@ def ask(
     llm: LLMConfig | None = None,
     prefer_llm: bool = False,
     use_llm: bool = False,
+    history: list[Any] | None = None,
 ) -> QAAnswer:
-    """Answer a natural-language question about ``df``.
+    """Answer (or generate) a response to a natural-language request about ``df``.
 
     Parameters
     ----------
     modeling, target:
         Optional modelling result / target column from the analysis run, used
-        for target questions and feature-importance questions.
+        for target questions, feature-importance questions and predictions
+        from the fitted model.
     llm:
         Explicit LLM configuration. When omitted and ``use_llm`` is true the
         environment is checked (``llm_config_from_env``).
     prefer_llm:
-        When an LLM is available, send every question to it (the rule engine's
-        result, if any, is provided as a computed hint).
+        When an LLM is available, generate every answer through the LLM (the
+        rule engine's result, if any, is passed along as context).
+    history:
+        Earlier :class:`QAAnswer` items, passed to the generative layer so
+        follow-up requests ("now filter to ...") have context.
     """
     q = (question or "").strip()
     data = normalize_columns(df)
@@ -1243,45 +1510,97 @@ def ask(
     except Exception as exc:  # noqa: BLE001 - never let Q&A crash the app
         rules_error = str(exc)[:160]
 
-    if prefer_llm and llm is not None:
-        hint = rules if rules is not None and rules.kind != _HELP_KIND else None
-        return _llm_answer(data, profile, modeling, info, llm, q, hint, target)
+    rules_ok = rules is not None and rules.kind != _HELP_KIND
+    if rules_ok and _wants_chart(q):
+        assert rules is not None
+        charts = _rule_charts(data, profile, q, rules, info)
+        if charts:
+            chart_note = "Chart generated locally from the data (offline, no LLM used)."
+            note = f"{rules.note} {chart_note}" if rules.note else chart_note
+            rules = replace(rules, charts=charts, note=note)
 
-    if rules is not None and rules.kind != _HELP_KIND:
+    # 1. The user prefers generated answers for every question.
+    if prefer_llm and llm is not None:
+        hint_text = None
+        if rules_ok and rules is not None:
+            hint_text = f"Rule-engine result: {rules.answer}"
+            if rules.table:
+                hint_text += (
+                    "\nRule-engine table: "
+                    + json.dumps(rules.table[:15], ensure_ascii=False, default=str)
+                )
+        generated = _generative_answer(
+            data, profile, q, modeling=modeling, target=target, llm=llm, history=history, hint_text=hint_text
+        )
+        if generated is not None:
+            if generated.kind != _HELP_KIND or not rules_ok or rules is None:
+                return generated
+            # The LLM failed on a question the rules can answer: fall back gracefully.
+            reason = generated.note or "The LLM call did not succeed."
+            return replace(rules, note=f"{reason} Showing the rule-based answer instead.")
+
+    # 2. Recognised question: answer instantly with the rule engine (plus a chart if asked).
+    if rules_ok and rules is not None:
         return rules
 
+    # 3. Unrecognised question: let the LLM write and run analysis code when configured.
     if llm is not None:
-        return _llm_answer(data, profile, modeling, info, llm, q, None, target)
+        generated = _generative_answer(
+            data, profile, q, modeling=modeling, target=target, llm=llm, history=history
+        )
+        if generated is not None:
+            if rules_error and generated.kind == _HELP_KIND and not generated.note:
+                generated.note = f"Something went wrong while computing that: {rules_error}"
+            return generated
 
-    help_answer = _help_answer(q, profile, target)
+    # 4. No LLM: explain what is supported.
+    help_answer = _help_answer(q, profile, target, llm_available=False)
     if rules_error:
         help_answer.note = f"Something went wrong while computing that: {rules_error}"
     return help_answer
 
 
 def example_questions(profile: DatasetProfile, task: TaskSpec | None = None) -> list[str]:
-    """A few questions tailored to the current dataset, for the UI's suggestion buttons."""
+    """A few requests tailored to the current dataset, for the UI's suggestion buttons."""
     target = task.target if task is not None and getattr(task, "target", None) else None
     target_profile = profile.column(target) if target else None
-    categoricals = [c for c in profile.columns if c.role == "categorical"]
+    categoricals = [c for c in profile.columns if c.role == "categorical" and c.name != target]
     numerics = [c for c in profile.columns if c.role == "numeric" and c.name != target]
     examples: list[str] = []
 
-    non_target_cats = [c for c in categoricals if c.name != target]
-    if non_target_cats and non_target_cats[0].top_values:
-        cat = non_target_cats[0]
+    if categoricals and numerics:
+        cat = categoricals[0]
+        if target_profile is not None and target_profile.role == "categorical":
+            examples.append(f"Plot {target} rate by {cat.name}")
+        else:
+            examples.append(f"Plot average {numerics[0].name} by {cat.name}")
+    elif numerics:
+        examples.append(f"Plot the distribution of {numerics[0].name}")
+
+    if numerics:
+        examples.append(f"Show the top 5 rows by {numerics[0].name}")
+
+    if target and target_profile is not None and target_profile.role == "categorical":
+        examples.append(f"What drives {target}?")
+
+    if categoricals and numerics:
+        cat = categoricals[0]
+        examples.append(f"Top 5 {cat.name} by average {numerics[0].name}")
+
+    if categoricals and categoricals[0].top_values:
+        cat = categoricals[0]
         examples.append(f"Show rows where {cat.name} = {cat.top_values[0]['value']}")
+
     if target_profile is not None and target_profile.role == "categorical" and target_profile.top_values:
         classes = sorted(t["value"] for t in target_profile.top_values)
         examples.append(f"Show rows where {target} = {classes[-1]}")
-    if non_target_cats and numerics:
-        examples.append(f"Top 5 {non_target_cats[0].name} by average {numerics[0].name}")
-    if target and target_profile is not None and target_profile.role == "categorical":
-        examples.append(f"What drives {target}?")
+
     if len(examples) < 4 and numerics:
         examples.append(f"What is the average {numerics[0].name}?")
+
     if len(examples) < 4:
         examples.append("Which columns have missing values?")
+
     unique: list[str] = []
     for example in examples:
         if example not in unique:

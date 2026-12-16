@@ -575,7 +575,7 @@ def train_and_compare(
 
     results.sort(key=sort_key)
 
-    return ModelingResult(
+    outcome = ModelingResult(
         task_type=task_type,
         target=target,
         metric=primary,
@@ -591,3 +591,8 @@ def train_and_compare(
         target_summary=_target_summary(task_type, rows[target], classes),
         notes=notes,
     )
+    # Keep the fitted winning pipeline on the object for in-session predictions
+    # (used by Ask DataPilot's generative layer). Not a dataclass field, so it
+    # stays out of to_dict()/JSON exports.
+    outcome.fitted_pipeline = best_pipeline  # type: ignore[attr-defined]
+    return outcome

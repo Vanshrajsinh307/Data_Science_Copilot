@@ -174,8 +174,9 @@ def test_unrecognised_question_returns_help_without_llm() -> None:
     answer = _ask(_bundle_churn(), "how do I get better accuracy for churn?")
     assert answer.kind == "help"
     assert answer.source == "rules"
-    assert "kinds of questions" in answer.answer
+    assert "kinds of requests" in answer.answer
     assert "contract_type" in answer.answer
+    assert "connect an LLM" in answer.answer
 
 
 def test_empty_question_returns_help() -> None:
@@ -199,6 +200,77 @@ def test_example_questions_are_tailored_to_dataset() -> None:
     assert any(column in joined for column in frame.columns)
 
 
+# ---------------------------------------------------------------------------
+# Offline generation: charts, row listings, distributions
+# ---------------------------------------------------------------------------
+
+def test_offline_chart_for_grouped_rate_question() -> None:
+    answer = _ask(_bundle_churn(), "Plot churn rate by contract_type")
+    assert answer.source == "rules"
+    assert answer.kind == "group"
+    assert len(answer.charts) == 1
+    assert answer.charts[0].startswith(b"\x89PNG\r\n\x1a\n")
+    assert "no LLM" in (answer.note or "")
+    payload = answer.to_dict()
+    assert "charts" not in payload
+    assert payload["chart_count"] == 1
+    json.dumps(payload)
+
+
+def test_offline_chart_for_grouped_average_question() -> None:
+    answer = _ask(_bundle_churn(), "generate a chart of average monthly charges by contract type")
+    assert answer.kind == "group"
+    assert len(answer.charts) == 1
+    assert answer.table and len(answer.table) == 3
+
+
+def test_offline_histogram_for_distribution_question() -> None:
+    answer = _ask(_bundle_churn(), "plot the distribution of monthly_charges")
+    assert answer.kind == "stat"
+    assert answer.source == "rules"
+    assert "mean" in answer.answer
+    assert len(answer.charts) == 1
+    assert answer.charts[0].startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_top_n_listing_with_filter() -> None:
+    frame, _ = _bundle_churn()
+    expected = frame[frame["churn"] == "Yes"].sort_values("monthly_charges", ascending=False).head(10)
+
+    answer = _ask(_bundle_churn(), "show me the top 10 customers by monthly_charges where churn = Yes")
+    assert answer.kind == "list"
+    assert answer.source == "rules"
+    assert answer.rows_matched == 191
+    assert answer.table and len(answer.table) == 10
+    assert [row["monthly_charges"] for row in answer.table] == expected["monthly_charges"].tolist()
+
+
+def test_sorted_listing_with_filter() -> None:
+    answer = _ask(_bundle_churn(), "list customers with support_calls >= 5 sorted by monthly_charges")
+    assert answer.kind == "list"
+    assert answer.rows_matched == 24
+    assert answer.table and len(answer.table) == 10
+    values = [row["monthly_charges"] for row in answer.table]
+    assert values == sorted(values)
+    assert all(row["support_calls"] >= 5 for row in answer.table)
+
+
+def test_listing_without_filter_returns_top_rows() -> None:
+    answer = _ask(_bundle_churn(), "show the top 5 rows by monthly_charges")
+    assert answer.kind == "list"
+    assert len(answer.table or []) == 5
+    values = [row["monthly_charges"] for row in answer.table]
+    assert values == sorted(values, reverse=True)
+
+
+def test_example_questions_include_chart_and_listing() -> None:
+    _, result = _bundle_churn()
+    examples = example_questions(result.profile, result.task)
+    assert any(example.startswith("Plot") for example in examples)
+    assert any("top 5 rows" in example for example in examples)
+    assert "What drives churn?" in examples
+
+
 # Module-level cached bundles (fixtures are function-scoped by default; these keep tests fast).
 _CACHE: dict[str, tuple[pd.DataFrame, object]] = {}
 
@@ -220,62 +292,221 @@ def _bundle_house():
 
 
 # ---------------------------------------------------------------------------
-# LLM layer
+# Generative layer (LLM writes code, DataPilot runs it locally)
 # ---------------------------------------------------------------------------
 
 def _llm_config() -> LLMConfig:
     return LLMConfig(base_url="https://example.invalid/v1", api_key="placeholder", model="demo-model")
 
 
-def test_llm_used_for_unrecognised_question(monkeypatch) -> None:
+def _json_reply(explanation: str, code: str) -> str:
+    return json.dumps({"explanation": explanation, "code": code})
+
+
+def test_llm_generates_table_for_unrecognised_question(monkeypatch) -> None:
     captured: dict[str, str] = {}
 
     def _fake(config, system, user, timeout=None):
         captured["system"] = system
         captured["user"] = user
-        return "An LLM-written answer."
+        return _json_reply(
+            "Counts customers per contract type.",
+            "result = df.groupby('contract_type').size().reset_index(name='rows')",
+        )
 
-    monkeypatch.setattr("datapilot.qa.chat_completion", _fake)
-    answer = _ask(_bundle_churn(), "how do I get better accuracy for churn?", llm=_llm_config())
+    monkeypatch.setattr("datapilot.generative.chat_completion", _fake)
+    answer = _ask(_bundle_churn(), "break the customers down by contract kind", llm=_llm_config())
+    assert answer.source == "llm"
+    assert answer.kind == "code"
+    assert answer.model == "demo-model"
+    assert answer.answer == "Counts customers per contract type."
+    assert answer.table and len(answer.table) == 3
+    assert sum(row["rows"] for row in answer.table) == 650
+    assert answer.code and "groupby" in answer.code
+    # The prompt carries the dataset schema, the model context and the user's request.
+    assert "contract_type" in captured["system"]
+    assert "model is a fitted" in captured["system"]
+    assert "break the customers down by contract kind" in captured["user"]
+
+
+def test_llm_generated_chart_is_captured(monkeypatch) -> None:
+    code = (
+        "import matplotlib.pyplot as plt\n"
+        "rates = df.groupby('contract_type')['churn'].apply(lambda s: (s == 'Yes').mean() * 100)\n"
+        "fig, ax = plt.subplots(figsize=(6, 3))\n"
+        "ax.bar(rates.index, rates.values)\n"
+        "ax.set_title('Churn rate by contract type')\n"
+        "result = rates.reset_index()\n"
+    )
+    monkeypatch.setattr(
+        "datapilot.generative.chat_completion",
+        lambda *a, **k: _json_reply("Charts churn rate per contract type.", code),
+    )
+    answer = _ask(_bundle_churn(), "make a custom revenue picture (charges times tenure)", llm=_llm_config())
+    assert answer.source == "llm"
+    assert answer.kind == "code"
+    assert len(answer.charts) == 1
+    assert answer.charts[0].startswith(b"\x89PNG\r\n\x1a\n")
+    assert answer.table and len(answer.table) == 3
+    assert "1 chart(s)" in (answer.note or "")
+    payload = answer.to_dict()
+    assert "charts" not in payload and payload["chart_count"] == 1
+    json.dumps(payload)
+
+
+def test_llm_code_is_repaired_after_an_error(monkeypatch) -> None:
+    calls: list[str] = []
+
+    def _fake(config, system, user, timeout=None):
+        calls.append(user)
+        if len(calls) == 1:
+            return _json_reply("First try.", "result = df['no_such_column'].mean()")
+        return _json_reply(
+            "Adds a derived column and shows the average.",
+            "df['tenure_years'] = df['tenure_months'] / 12\nresult = df[['tenure_months', 'tenure_years']].head(5)",
+        )
+
+    monkeypatch.setattr("datapilot.generative.chat_completion", _fake)
+    answer = _ask(_bundle_churn(), "create a new column tenure_years = tenure_months / 12", llm=_llm_config())
+    assert answer.source == "llm"
+    assert answer.kind == "code"
+    assert len(calls) == 2
+    assert "KeyError" in calls[1]  # the failing error is sent back to the LLM
+    assert answer.table and len(answer.table) == 5
+    first = answer.table[0]
+    assert "tenure_years" in first
+    assert abs(first["tenure_years"] - first["tenure_months"] / 12) < 0.001
+
+
+def test_llm_code_that_keeps_failing_reports_the_error(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "datapilot.generative.chat_completion",
+        lambda *a, **k: _json_reply("Broken.", "result = df['still_missing'].sum()"),
+    )
+    answer = _ask(_bundle_churn(), "create a new column tenure_years = tenure_months / 12", llm=_llm_config())
+    assert answer.source == "llm"
+    assert answer.kind == "code"
+    assert answer.table is None
+    assert answer.note and "Code execution error" in answer.note
+    assert "KeyError" in answer.note
+
+
+def test_llm_forbidden_code_is_rejected(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "datapilot.generative.chat_completion",
+        lambda *a, **k: _json_reply("Reads files.", "import os\nresult = os.listdir('.')"),
+    )
+    answer = _ask(_bundle_churn(), "create a new column tenure_years = tenure_months / 12", llm=_llm_config())
+    assert answer.source == "llm"
+    assert answer.note and "not allowed" in answer.note
+    assert answer.charts == []
+
+
+def test_llm_can_predict_with_the_fitted_model(monkeypatch) -> None:
+    code = (
+        "row = pd.DataFrame([{\n"
+        "    'tenure_months': 5, 'monthly_charges': 90.0, 'total_charges': 450.0,\n"
+        "    'contract_type': 'Month-to-month', 'payment_method': 'Electronic check',\n"
+        "    'support_calls': 2, 'is_senior': 0,\n"
+        "}])\n"
+        "proba = model.predict_proba(row)[0]\n"
+        "result = {str(label): round(float(p) * 100, 1) for label, p in zip(model.classes_, proba)}\n"
+    )
+    monkeypatch.setattr(
+        "datapilot.generative.chat_completion",
+        lambda *a, **k: _json_reply("Predicts churn probability for that customer.", code),
+    )
+    answer = _ask(
+        _bundle_churn(),
+        "predict churn for a customer with tenure 5, monthly charges 90, month-to-month",
+        llm=_llm_config(),
+    )
+    assert answer.source == "llm"
+    assert answer.kind == "code"
+    assert answer.note is None
+    assert answer.table and len(answer.table) == 1
+    assert set(answer.table[0]) == {"No", "Yes"}
+    assert abs(sum(float(v) for v in answer.table[0].values()) - 100.0) < 1.0
+
+
+def test_llm_plain_text_reply_is_returned_as_an_explanation(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "datapilot.generative.chat_completion",
+        lambda *a, **k: "Try adding interaction features to improve accuracy.",
+    )
+    answer = _ask(_bundle_churn(), "create a new column tenure_years = tenure_months / 12", llm=_llm_config())
     assert answer.source == "llm"
     assert answer.kind == "llm"
-    assert answer.model == "demo-model"
-    assert answer.answer == "An LLM-written answer."
-    assert "Dataset facts" in captured["user"]
-    assert '"dataset"' in captured["user"] and '"columns"' in captured["user"]
+    assert "interaction features" in answer.answer
+    assert answer.code is None
 
 
-def test_prefer_llm_passes_computed_answer_as_hint(monkeypatch) -> None:
+def test_history_is_sent_to_the_llm(monkeypatch) -> None:
+    captured: dict[str, str] = {}
+
+    def _fake(config, system, user, timeout=None):
+        captured["system"] = system
+        return _json_reply("Shows a few rows.", "result = df.head(3)")
+
+    monkeypatch.setattr("datapilot.generative.chat_completion", _fake)
+    frame, result = _bundle_churn()
+    earlier = ask(
+        frame,
+        result.profile,
+        "How many rows where churn = Yes?",
+        modeling=result.modeling,
+        target=result.task.target,
+    )
+    answer = ask(
+        frame,
+        result.profile,
+        "create a new column tenure_years = tenure_months / 12",
+        modeling=result.modeling,
+        target=result.task.target,
+        llm=_llm_config(),
+        history=[earlier],
+    )
+    assert answer.source == "llm"
+    assert "Earlier question: How many rows where churn = Yes?" in captured["system"]
+    assert answer.table and len(answer.table) == 3
+
+
+def test_prefer_llm_passes_computed_answer_as_context(monkeypatch) -> None:
     captured: dict[str, str] = {}
 
     def _fake(config, system, user, timeout=None):
         captured["user"] = user
-        return "LLM explanation of the computed answer."
+        return _json_reply(
+            "Visualises the computed counts.",
+            "result = df.assign(is_churned=df['churn'] == 'Yes').groupby('is_churned').size()",
+        )
 
-    monkeypatch.setattr("datapilot.qa.chat_completion", _fake)
+    monkeypatch.setattr("datapilot.generative.chat_completion", _fake)
     answer = _ask(_bundle_churn(), "How many rows where churn = Yes?", llm=_llm_config(), prefer_llm=True)
     assert answer.source == "llm"
-    assert "computed_answer" in captured["user"]
+    assert answer.kind == "code"
+    assert "Rule-engine result" in captured["user"]
     assert "191" in captured["user"]
-    assert answer.table and len(answer.table) >= 1  # the rule table is still shown
+    assert answer.table and len(answer.table) == 2
 
 
 def test_llm_failure_on_unrecognised_question_falls_back_to_help(monkeypatch) -> None:
     def _boom(*args, **kwargs):
         raise RuntimeError("HTTP 401: invalid key")
 
-    monkeypatch.setattr("datapilot.qa.chat_completion", _boom)
-    answer = _ask(_bundle_churn(), "how do I get better accuracy?", llm=_llm_config())
+    monkeypatch.setattr("datapilot.generative.chat_completion", _boom)
+    answer = _ask(_bundle_churn(), "create a new column tenure_years = tenure_months / 12", llm=_llm_config())
     assert answer.kind == "help"
     assert answer.note and "LLM call failed" in answer.note
     assert "401" in answer.note
+    assert "configured LLM" in answer.answer
 
 
 def test_llm_failure_with_prefer_llm_falls_back_to_rule_answer(monkeypatch) -> None:
     def _boom(*args, **kwargs):
         raise ConnectionError("endpoint unreachable")
 
-    monkeypatch.setattr("datapilot.qa.chat_completion", _boom)
+    monkeypatch.setattr("datapilot.generative.chat_completion", _boom)
     answer = _ask(_bundle_churn(), "How many rows where churn = Yes?", llm=_llm_config(), prefer_llm=True)
     assert answer.source == "rules"
     assert answer.rows_matched == 191
@@ -283,7 +514,16 @@ def test_llm_failure_with_prefer_llm_falls_back_to_rule_answer(monkeypatch) -> N
 
 
 def test_llm_empty_reply_falls_back(monkeypatch) -> None:
-    monkeypatch.setattr("datapilot.qa.chat_completion", lambda *a, **k: "   ")
-    answer = _ask(_bundle_churn(), "how do I get better accuracy?", llm=_llm_config())
+    monkeypatch.setattr("datapilot.generative.chat_completion", lambda *a, **k: "   ")
+    answer = _ask(_bundle_churn(), "create a new column tenure_years = tenure_months / 12", llm=_llm_config())
     assert answer.kind == "help"
     assert answer.note and "empty" in answer.note
+
+
+def test_generated_answer_returns_none_without_llm() -> None:
+    from datapilot.generative import generated_answer
+
+    frame, result = _bundle_churn()
+    assert (
+        generated_answer(frame, result.profile, "anything", modeling=result.modeling, llm=None) is None
+    )

@@ -324,7 +324,10 @@ def _sidebar() -> dict[str, Any]:
                     "(optionally `DATAPILOT_LLM_BASE_URL`) to enable them."
                 )
             else:
-                st.sidebar.caption(f"LLM ready: `{cfg.model}` (used only when ticked).")
+                st.sidebar.caption(
+                    f"LLM ready: `{cfg.model}` (report only when ticked; Ask DataPilot uses it "
+                    "for free-form requests)."
+                )
 
             state["clicked"] = st.sidebar.button(
                 "Analyze dataset",
@@ -391,7 +394,7 @@ def _render_landing(df_loaded: bool, analysis_error: str | None) -> None:
     <li><b>Confirm the target</b> — auto-detect suggests the column to predict; override it if you like.</li>
     <li><b>Analyze</b> — DataPilot profiles, trains, compares and explains in one pass.</li>
     <li><b>Explore</b> — read the report and charts, then download the Markdown report or the raw JSON.</li>
-    <li><b>Ask questions</b> — open <b>Ask DataPilot</b> to ask about filters, averages, rates or drivers in plain English.</li>
+    <li><b>Ask questions</b> — open <b>Ask DataPilot</b> to request filters, charts, top-N lists, new columns or predictions in plain English and get the result generated on your data.</li>
   </ol>
 </div>
 """,
@@ -734,26 +737,30 @@ def _render_ask_tab(
     st.markdown("#### Ask anything about this dataset")
     if cfg is not None:
         st.caption(
-            "Counts, filters, averages, rates, grouped comparisons and drivers of the target are "
-            "answered instantly by the rule-based engine, computed straight from the CSV. "
-            "Anything else is sent to the configured LLM with a compact facts sheet (no raw data "
-            "beyond a 5-row sample)."
+            "Counts, filters, top-N lists, averages, rates, grouped comparisons, charts and drivers "
+            "of the target are answered instantly by the rule-based engine, computed straight from "
+            "the CSV. Anything else (custom charts, new columns, multi-step analysis, a prediction "
+            "for a specific row) is sent to the configured LLM, which writes Python code that "
+            "DataPilot runs locally on the real dataset and shows you the resulting chart, table "
+            "and code."
         )
         prefer_llm = st.toggle(
-            f"Let the LLM ({cfg.model}) answer every question",
+            f"Let the LLM ({cfg.model}) generate every answer",
             value=False,
             key=f"ask_llm::{signature}",
-            help="Off: recognised questions are answered instantly by rules and only the rest go "
-            "to the LLM. On: every question goes to the LLM, with the rule-based result (if any) "
-            "passed along as a computed hint.",
+            help="Off: recognised requests are answered instantly by rules (and charts are drawn "
+            "locally); only the rest go to the LLM. On: every request goes to the LLM, which "
+            "writes analysis code run locally against the dataset (the rule result, if any, is "
+            "passed along for context).",
         )
     else:
         prefer_llm = False
         st.caption(
-            "Counts, filters, averages, rates, grouped comparisons and drivers of the target are "
-            "answered instantly by the rule-based engine, computed straight from the CSV. "
-            "Questions it doesn't recognise need an LLM — set the LLM environment variables "
-            "(see README) and restart the app; otherwise you'll get a list of supported questions."
+            "Counts, filters, top-N lists, averages, rates, grouped comparisons, charts and drivers "
+            "of the target are answered instantly by the rule-based engine, computed straight from "
+            "the CSV. Free-form requests (custom charts, new columns, predictions for a specific "
+            "row) need an LLM: set the LLM environment variables (see README) and restart the app. "
+            "Until then you'll get a list of supported requests instead."
         )
 
     examples = example_questions(profile, result.task)
@@ -770,7 +777,7 @@ def _render_ask_tab(
         question = st.text_input(
             "Your question",
             key=f"ask_input::{signature}",
-            placeholder="e.g. What is the average monthly_charges where churn = Yes?",
+            placeholder="e.g. Plot the churn rate by contract_type, or: Show the top 10 rows by monthly_charges",
             label_visibility="collapsed",
         )
         submitted = st.form_submit_button("Ask", type="primary")
@@ -782,6 +789,7 @@ def _render_ask_tab(
         pending.append(question.strip())
 
     for asked in pending:
+        earlier = list(history)
         with st.spinner("Asking DataPilot…"):
             try:
                 answer = ask(
@@ -792,6 +800,7 @@ def _render_ask_tab(
                     target=target,
                     llm=cfg,
                     prefer_llm=prefer_llm,
+                    history=earlier,
                 )
             except Exception as exc:  # noqa: BLE001 - never crash the page
                 answer = QAAnswer(
@@ -808,12 +817,30 @@ def _render_ask_tab(
             st.markdown(item.question)
         with st.chat_message("assistant", avatar="🧭"):
             st.markdown(item.answer)
+            for index, png in enumerate(item.charts or []):
+                st.image(
+                    io.BytesIO(png),
+                    caption=f"Chart {index + 1} of {len(item.charts)}",
+                    width="stretch",
+                )
             if item.table:
                 st.dataframe(pd.DataFrame(item.table), hide_index=True, width="stretch")
-            if item.source == "llm":
+            if item.code:
+                with st.expander("Generated code (run locally by DataPilot)"):
+                    st.code(item.code, language="python")
+            if item.source == "llm" and item.code:
                 st.caption(
-                    f"Answered by `{item.model}` (LLM), grounded in the computed facts. "
-                    "LLM text can be wrong — check the numbers against the table."
+                    f"Generated by `{item.model}`: the LLM wrote Python code and DataPilot ran it "
+                    "locally on the dataset in a restricted sandbox to produce the output above. "
+                    "LLM-written code can be wrong — check the numbers."
+                )
+            elif item.source == "llm":
+                st.caption(
+                    f"Answered by `{item.model}` (LLM). LLM text can be wrong — check the numbers."
+                )
+            elif item.charts:
+                st.caption(
+                    "Computed and charted locally by the rule-based engine (no LLM used)."
                 )
             else:
                 st.caption("Answered instantly by the rule-based engine (no LLM used).")
