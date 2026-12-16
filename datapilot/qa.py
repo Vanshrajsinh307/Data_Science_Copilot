@@ -213,18 +213,38 @@ def _find_columns_in_order(
     variants: list[tuple[str, str]],
     allowed: set[str] | None = None,
 ) -> list[str]:
-    """All columns mentioned in ``text``, ordered by where they first appear."""
+    """All columns mentioned in ``text``, ordered by where they first appear.
+
+    A shorter name inside a longer matched name is ignored, so "unit" does not
+    add the ``units`` column when the text says "unit price" (``unitPrice``).
+    """
     padded = _norm(text)
     hits: list[tuple[int, int, str]] = []
     for variant, col in variants:
         if allowed is not None and col not in allowed:
             continue
-        pos = padded.find(f" {variant} ")
-        if pos != -1:
-            hits.append((pos, -len(variant), col))
-    hits.sort()
+        needle = f" {variant} "
+        start = 0
+        while True:
+            pos = padded.find(needle, start)
+            if pos == -1:
+                break
+            hits.append((pos, pos + len(needle), col))
+            start = pos + 1
+    spans: list[tuple[int, int, str]] = []
+    for hit in hits:
+        covered = any(
+            other is not hit
+            and other[0] <= hit[0]
+            and hit[1] <= other[1]
+            and (other[1] - other[0]) > (hit[1] - hit[0])
+            for other in hits
+        )
+        if not covered:
+            spans.append(hit)
+    spans.sort(key=lambda item: (item[0], -(item[1] - item[0]), item[2]))
     ordered: list[str] = []
-    for _, _, col in hits:
+    for _, _, col in spans:
         if col not in ordered:
             ordered.append(col)
     return ordered
@@ -349,10 +369,16 @@ def _describe_conditions(conditions: list[Condition]) -> str:
 # Implicit value filters ("... la-liga ..." without a "where" clause)
 # ---------------------------------------------------------------------------
 
+# Values too common in ordinary questions ("is churn = yes?", "no missing values")
+# to be treated as an implicit filter unless the user writes an explicit condition.
 _IMPLICIT_STOP_VALUES = {
-    "yes", "no", "true", "false", "home", "away", "draw", "win", "loss", "lose",
-    "other", "none", "null", "nan", "unknown", "na", "male", "female", "0", "1",
+    "yes", "no", "true", "false", "none", "null", "nan", "unknown", "na", "other",
 }
+_CHART_WORDS_RE = re.compile(
+    r"\b(plot|plots|chart|charts|graph|graphs|histogram|hist|visuali[sz]e)\b"
+    r"|\bdraw\s+(?:me\s+)?(?:a|an|the)?\s*(?:chart|plot|graph|histogram|bar|pie|line|scatter|box)\b",
+    re.I,
+)
 _COUNT_PHRASE_RE = re.compile(
     r"\b(?:how many|number of|count(?: of)?|count the)\s+(?:[a-z0-9-]+\s+){0,2}"
     r"(rows?|records?|entries|matches?|games?|players?|customers?|users?|items?|orders?|"
@@ -374,6 +400,129 @@ def _stem(word: str) -> str:
     if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
         return word[:-1]
     return word
+
+
+def _name_words(name: Any) -> set[str]:
+    """Stemmed words of a column name, split on camelCase and separators."""
+    return {_stem(word) for word in _camel_words(name)}
+
+
+def _name_linked(measure: str, column: str) -> bool:
+    """True when two column names share a word (``homeGoals`` and ``home``)."""
+    return bool(_name_words(measure) & _name_words(column))
+
+
+_GENERIC_MEASURE_WORDS = {
+    "total", "average", "avg", "mean", "sum", "min", "max", "minimum", "maximum",
+    "count", "counts", "id", "ids", "no", "num", "number", "code", "key", "index",
+    "rate", "ratio", "pct", "percent", "percentage",
+}
+
+
+def _measure_aliases(
+    columns: list[str], numeric_cols: set[str], reserved_stems: set[str] | None = None
+) -> list[tuple[str, str]]:
+    """Short aliases that let ordinary words find numeric measure columns.
+
+    ``rainfallMm`` -> "rainfall", ``unitPrice`` -> "price", ``homeGoals`` -> "goals".
+    A word is only used as an alias when it is not part of a non-numeric column's
+    name (so "home" never aliases ``homeGoals`` when a ``home`` column exists) and
+    not a word in a category value (so "draw" or "month" stay filter values). Head
+    nouns shared by several numeric columns (``openPrice``/``closePrice`` ->
+    "price") map to each of them; the caller decides whether that is ambiguous.
+    """
+    reserved = {_stem(word) for word in (reserved_stems or set())}
+    words_by_col: dict[str, set[str]] = {str(col): _name_words(col) for col in columns}
+    claimed_by_other_kinds: set[str] = set()
+    for col, words in words_by_col.items():
+        if col not in numeric_cols:
+            claimed_by_other_kinds |= words
+
+    aliases: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(word: str, col: str) -> None:
+        forms = [word]
+        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            forms.append(word[:-1])
+        elif len(word) >= 3:
+            forms.append(word + "s")
+        for form in forms:
+            key = (form, col)
+            if key not in seen:
+                seen.add(key)
+                aliases.append(key)
+
+    for col in sorted(numeric_cols):
+        raw_words = _camel_words(col)
+        if len(raw_words) < 2:
+            continue
+        for index, word in enumerate(raw_words):
+            if len(word) < 3 or word.isdigit() or word in _GENERIC_MEASURE_WORDS:
+                continue
+            stemmed = _stem(word)
+            if stemmed in reserved:
+                continue
+            owners = {name for name, words in words_by_col.items() if stemmed in words}
+            if index == len(raw_words) - 1:
+                if stemmed not in claimed_by_other_kinds:
+                    _add(word, col)
+            elif owners == {col}:
+                _add(word, col)
+    aliases.sort(key=lambda item: len(item[0]), reverse=True)
+    return aliases
+
+
+_FLAG_PREFIX_WORDS = {"has", "have", "is", "are", "was", "were", "with", "flag"}
+
+
+def _flag_aliases(
+    columns: list[str],
+    data: pd.DataFrame,
+    profile: DatasetProfile,
+    reserved_stems: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Aliases for Yes/No flag columns: ``has_garage`` -> "garage", ``is_senior`` -> "senior".
+
+    Lets "how many houses have a garage?" or "how many customers are senior?" find the
+    flag column even though the question does not use its exact header.
+    """
+    reserved = {_stem(word) for word in (reserved_stems or set())}
+    words_by_col = {str(col): _name_words(col) for col in columns}
+    aliases: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for col_profile in profile.columns:
+        name = col_profile.name
+        if col_profile.role in ("numeric", "datetime", "text", "id") or name not in data.columns:
+            continue
+        values = data[name].dropna().astype(str).str.strip()
+        lowered = {value.lower() for value in values.unique()}
+        if len(lowered) != 2 or not (
+            {"yes", "no"} <= lowered or {"true", "false"} <= lowered or {"1", "0"} <= lowered
+        ):
+            continue
+        for word in _camel_words(name):
+            if len(word) < 3 or word.isdigit() or word in _GENERIC_MEASURE_WORDS:
+                continue
+            if word in _FLAG_PREFIX_WORDS:
+                continue
+            stemmed = _stem(word)
+            if stemmed in reserved:
+                continue
+            owners = {col for col, words in words_by_col.items() if stemmed in words}
+            if owners != {name}:
+                continue
+            forms = [word]
+            if word.endswith("s") and not word.endswith("ss"):
+                forms.append(word[:-1])
+            else:
+                forms.append(word + "s")
+            for form in forms:
+                if (form, name) not in seen:
+                    seen.add((form, name))
+                    aliases.append((form, name))
+    aliases.sort(key=lambda item: len(item[0]), reverse=True)
+    return aliases
 
 
 def _find_value_matches(
@@ -418,11 +567,18 @@ def _value_matches(
     variants: list[tuple[str, str]],
     exclude_columns: set[str],
 ) -> list[tuple[str, list[str]]]:
-    """Value mentions in a question, ignoring column-name phrases (e.g. "home goals")."""
+    """Value mentions in a question, ignoring column-name phrases (e.g. "home goals").
+
+    A word is kept when it is itself a category value: if a ``home`` column exists
+    and another column contains the value "home", "how many home matches ..."
+    still filters on that value.
+    """
     padded = _norm(question)
+    present = {phrase for phrase, _ in _find_value_matches(padded, data, profile)}
     for variant, col in variants:
-        if col in exclude_columns:
-            padded = padded.replace(f" {variant} ", " ")
+        if col not in exclude_columns or variant in present:
+            continue
+        padded = padded.replace(f" {variant} ", " ")
     padded = " " + re.sub(r"\s+", " ", padded).strip() + " "
     return _find_value_matches(padded, data, profile)
 
@@ -435,46 +591,80 @@ def _actual_category_value(data: pd.DataFrame, col: str, phrase: str) -> str:
 
 
 def _measure_columns(
-    question: str, numeric_cols: set[str], variants: list[tuple[str, str]]
+    question: str,
+    numeric_cols: set[str],
+    variants: list[tuple[str, str]],
+    aliases: list[tuple[str, str]] | tuple[()] = (),
 ) -> list[str]:
     """Numeric columns the question appears to measure.
 
-    Columns named explicitly win (including camelCase, e.g. "home goals" ->
-    ``homeGoals``). Otherwise plural nouns in the question that match the main
-    word of a numeric column are used ("goals" -> ``homeGoals`` and ``awayGoals``).
+    Full column names win (including camelCase, e.g. "home goals" -> ``homeGoals``);
+    otherwise shorter measure aliases built by :func:`_measure_aliases` are used
+    ("price" -> ``unitPrice``, "goals" -> ``homeGoals`` and ``awayGoals``).
     """
     mentioned = _find_columns_in_order(question, variants, allowed=numeric_cols)
     if mentioned:
         return mentioned
-    question_words = {_stem(word) for word in re.findall(r"[a-z0-9]+", question.lower())}
-    return [
-        col for col in sorted(numeric_cols)
-        if {_stem(word) for word in _camel_words(col)} & question_words
-    ]
+    return _find_columns_in_order(question, list(aliases), allowed=numeric_cols)
+
+
+def _value_condition_mask(
+    data: pd.DataFrame, matches: list[tuple[str, list[str]]]
+) -> tuple[pd.Series | None, str]:
+    """Row mask for mentioned values: OR within one category column, AND across categories."""
+    combined: pd.Series | None = None
+    desc_parts: list[str] = []
+    for phrase, cols in matches:
+        group_mask: pd.Series | None = None
+        descs: list[str] = []
+        for col in cols:
+            cond = Condition(col, "=", _actual_category_value(data, col, phrase))
+            mask = _apply_conditions(data, [cond])
+            if mask is None:
+                continue
+            group_mask = mask if group_mask is None else (group_mask | mask)
+            desc = _describe_conditions([cond])
+            if desc not in descs:
+                descs.append(desc)
+        if group_mask is None:
+            return None, ""
+        combined = group_mask if combined is None else (combined & group_mask)
+        part = " or ".join(descs)
+        desc_parts.append(f"({part})" if len(descs) > 1 else part)
+    if combined is None:
+        return None, ""
+    return combined, " and ".join(desc_parts)
 
 
 def _pair_measure_columns(
-    measure_cols: list[str], value_cols: list[str], data: pd.DataFrame
-) -> list[tuple[str, str]]:
-    """Match each measure column to the value column it belongs to.
+    measure_cols: list[str], matches: list[tuple[str, list[str]]]
+) -> list[tuple[str, list[tuple[str, list[str]]]]]:
+    """Match each measure to the value columns its filters should apply to.
 
-    ``homeGoals`` naturally pairs with ``home`` and ``awayGoals`` with ``away``
-    when a team name is mentioned in both columns.
+    When the mentioned value lives in several columns, a measure only uses the
+    columns whose names share a word with it: ``homeGoals`` with ``home`` and
+    ``awayGoals`` with ``away`` when a team name appears in both. Values stored in
+    a single column (a league, a grade, a city) apply to every measure.
     """
-    if len(value_cols) == 1:
-        return [(measure, value_cols[0]) for measure in measure_cols]
-    pairings: list[tuple[str, str]] = []
+    pairings: list[tuple[str, list[tuple[str, list[str]]]]] = []
     for measure in measure_cols:
-        words = {_stem(word) for word in _camel_words(measure)}
-        linked = [col for col in value_cols if {_stem(word) for word in _camel_words(col)} & words]
-        if len(linked) == 1:
-            pairings.append((measure, linked[0]))
-    if pairings:
-        return pairings
-    if len(measure_cols) == 1:
-        best = min(value_cols, key=lambda col: int(data[col].nunique()))
-        return [(measure_cols[0], best)]
-    return []
+        applied: list[tuple[str, list[str]]] = []
+        usable = True
+        for phrase, cols in matches:
+            if len(cols) == 1:
+                applied.append((phrase, cols))
+                continue
+            linked = [col for col in cols if _name_linked(measure, col)]
+            if linked:
+                applied.append((phrase, linked))
+            elif len(measure_cols) == 1:
+                applied.append((phrase, cols))
+            else:
+                usable = False
+                break
+        if usable and applied:
+            pairings.append((measure, applied))
+    return pairings
 
 
 def _implicit_value_answer(
@@ -483,55 +673,143 @@ def _implicit_value_answer(
     profile: DatasetProfile,
     variants: list[tuple[str, str]],
     numeric_cols: set[str],
+    *,
+    aliases: list[tuple[str, str]] | tuple[()] = (),
+    group_col: str | None = None,
+    info: dict[str, Any] | None = None,
 ) -> QAAnswer | None:
-    """Handle requests that filter on a category value without saying "where".
+    """Handle requests that filter on category values without saying "where".
 
-    Examples: "How many home goals does la-liga have?", "total home goals for
-    la-liga", "how many matches did Real Madrid play?", "show la-liga matches".
+    Works from the values present in the data, whatever the dataset: counting
+    rows ("how many orders from X?", "how many matches did X play?"), aggregating
+    a measure ("total goals for X", "average price in X"), target rates
+    ("churn rate for X"), and row listings ("show X orders").
     """
     ql = question.lower()
-    if _GROUP_MARK_RE.search(ql):
+    if (
+        group_col is not None
+        or _GROUP_MARK_RE.search(ql)
+        or _CHART_WORDS_RE.search(ql)
+        or re.search(r"\b(predict|predicts?|prediction|forecast|simulate|what\s+if)\b", ql)
+    ):
         return None
     count_phrase = _COUNT_PHRASE_RE.search(ql) is not None
-    measure_cols = [] if count_phrase else _measure_columns(question, numeric_cols, variants)
+    measure_cols = [] if count_phrase else _measure_columns(question, numeric_cols, variants, aliases)
+    # Strip full column names only: a short alias ("month" for tenure_months) must
+    # not erase a category value that happens to contain the same word.
     matches = _value_matches(question, data, profile, variants, set(numeric_cols))
     if not matches:
         return None
-    phrase, value_cols = matches[0]
     agg = _detect_agg(ql)
+    rate_intent = _m(ql, _RATE_WORDS)
     count_intent = _m(ql, r"\b(how many|how much|count|number of)\b") or count_phrase
+    listing_intent = agg is None and _m(ql, _LISTING_WORDS)
+    target_name = info["name"] if info is not None else None
+    if (
+        not measure_cols
+        and not count_intent
+        and not rate_intent
+        and agg in _STAT_AGGS
+        and info is not None
+        and info.get("task") == "regression"
+        and target_name in data.columns
+    ):
+        measure_cols = [target_name]  # "average for X" -> average of the regression target
+    if (
+        agg is None
+        and not count_intent
+        and not listing_intent
+        and not rate_intent
+        and len(measure_cols) == 1
+        and not _m(ql, r"^\s*(which|who|find|list|show|display|top|bottom|rank|give)\b")
+    ):
+        agg = "mean"  # "price for X" / "what is the price for X?"
     if agg is None and count_intent and measure_cols:
         agg = "sum"
 
-    def _mask_for(col: str) -> tuple[pd.Series | None, str]:
-        actual = _actual_category_value(data, col, phrase)
-        cond = Condition(col, "=", actual)
-        return _apply_conditions(data, [cond]), _describe_conditions([cond])
-
-    def _or_masks(columns: list[str]) -> tuple[pd.Series | None, str]:
-        combined: pd.Series | None = None
-        descs: list[str] = []
-        for col in columns:
-            mask, desc = _mask_for(col)
-            if mask is None:
-                continue
-            combined = mask if combined is None else (combined | mask)
-            if desc not in descs:
-                descs.append(desc)
-        if combined is None or not descs:
-            return None, ""
-        return combined, " or ".join(descs) if len(descs) > 1 else descs[0]
+    if not measure_cols and rate_intent and info is not None and target_name in data.columns:
+        # A value that belongs to the target column names the class of interest
+        # ("what share of X are <class>?"); other values are filters.
+        class_phrase: str | None = None
+        filter_matches: list[tuple[str, list[str]]] = []
+        for phrase, cols in matches:
+            non_target = [col for col in cols if col != target_name]
+            if non_target:
+                filter_matches.append((phrase, non_target))
+            elif class_phrase is None:
+                class_phrase = phrase
+        if not filter_matches:
+            return None
+        mask, cond_text = _value_condition_mask(data, filter_matches)
+        if mask is None:
+            return None
+        classes = [
+            str(c) for c in (
+                info.get("classes") or sorted(data[target_name].dropna().astype(str).unique().tolist())
+            )
+        ]
+        series = data.loc[mask, target_name].dropna().astype(str)
+        matched = int(mask.sum())
+        total = len(data)
+        if class_phrase is not None:
+            wanted = _actual_category_value(data, target_name, class_phrase)
+            positive: str | None = next(
+                (c for c in classes if c.strip().lower() == str(wanted).strip().lower()), None
+            )
+        else:
+            positive = classes[-1] if len(classes) == 2 else None
+        note = f"Filter applied: {cond_text}."
+        if matched > 10:
+            note += " Table shows the first 10 matching rows."
+        if positive is not None:
+            hit = int((series == positive).sum())
+            valid = int(len(series))
+            rate = round(100.0 * hit / valid, 1) if valid else 0.0
+            text = (
+                f"Among the **{matched:,}** matching rows (out of {total:,}), **{rate}%** have "
+                f"`{target_name}` = `{positive}` ({hit:,} of {valid:,} rows)."
+            )
+            table_frame = pd.DataFrame(
+                {
+                    "metric": [f"{positive} rows", "rate (%)", "matching rows"],
+                    "value": [f"{hit:,}", f"{rate:.1f}%", f"{matched:,}"],
+                }
+            )
+        elif len(classes) > 2:
+            counts = series.value_counts()
+            valid = int(len(series)) or 1
+            table_frame = pd.DataFrame(
+                {
+                    target_name: counts.index.astype(str),
+                    "rows": counts.values.astype(int),
+                    "share (%)": (100.0 * counts.values / valid).round(1),
+                }
+            )
+            text = (
+                f"Among the **{matched:,}** matching rows (out of {total:,}), the `{target_name}` "
+                "breakdown is in the table."
+            )
+        else:
+            return None
+        return QAAnswer(
+            question=question,
+            answer=text,
+            kind="filter",
+            table=_records(table_frame),
+            rows_matched=matched,
+            note=note,
+        )
 
     if measure_cols and agg in _STAT_AGGS:
-        pairings = _pair_measure_columns(measure_cols, value_cols, data)
+        pairings = _pair_measure_columns(measure_cols, matches)
         if not pairings:
             return None
         combined_mask: pd.Series | None = None
         descs: list[str] = []
         pieces: list[pd.Series] = []
         used: list[str] = []
-        for measure, col in pairings:
-            mask, desc = _mask_for(col)
+        for measure, applied in pairings:
+            mask, desc = _value_condition_mask(data, applied)
             if mask is None:
                 continue
             pieces.append(pd.to_numeric(data.loc[mask, measure], errors="coerce").dropna())
@@ -544,7 +822,12 @@ def _implicit_value_answer(
             return None
         values = pd.concat(pieces) if len(pieces) > 1 else pieces[0]
         measure_text = " + ".join(f"`{name}`" for name in used)
-        cond_text = " or ".join(descs) if len(descs) > 1 else descs[0]
+        if len(descs) == 1:
+            cond_text = descs[0]
+        else:
+            cond_text = " or ".join(
+                f"({desc})" if " and " in desc else desc for desc in descs
+            )
         matched = int(combined_mask.sum())
         total = len(data)
         note = f"Filter applied: {cond_text}."
@@ -574,8 +857,8 @@ def _implicit_value_answer(
             note=note,
         )
 
-    if not measure_cols and count_intent and count_phrase:
-        combined_mask, cond_text = _or_masks(value_cols)
+    if not measure_cols and count_intent and not rate_intent:
+        combined_mask, cond_text = _value_condition_mask(data, matches)
         if combined_mask is None:
             return None
         matched = int(combined_mask.sum())
@@ -593,8 +876,14 @@ def _implicit_value_answer(
             note=note,
         )
 
-    if not measure_cols and not count_intent and agg is None and _m(ql, _LISTING_WORDS):
-        combined_mask, cond_text = _or_masks(value_cols)
+    listing_verb = _m(ql, r"\b(show|list|display|find|filter|see|give me)\b")
+    if (
+        not count_intent
+        and not rate_intent
+        and agg is None
+        and (listing_verb or (not measure_cols and listing_intent))
+    ):
+        combined_mask, cond_text = _value_condition_mask(data, matches)
         if combined_mask is None:
             return None
         matched = int(combined_mask.sum())
@@ -784,6 +1073,7 @@ def _filter_answer(
     main: str,
     info: dict[str, Any] | None,
     variants: list[tuple[str, str]],
+    aliases: list[tuple[str, str]] | tuple[()] = (),
 ) -> QAAnswer | None:
     mask = _apply_conditions(data, conditions)
     if mask is None:
@@ -808,11 +1098,19 @@ def _filter_answer(
     rate_intent = _m(ql, _RATE_WORDS)
     count_intent = _m(ql, r"\b(how many|count|number of)\b")
     numeric_cols = {c.name for c in profile.columns if c.role == "numeric"} & set(map(str, data.columns))
-    # "how many homeGoals where ..." / "how many home goals where ..." sums the
-    # named numeric measure instead of counting rows.
-    if agg is None and count_intent and not rate_intent and _find_column(main_l, variants, allowed=numeric_cols) is not None:
+    # Full column names win over shorter measure aliases ("goals" -> homeGoals/awayGoals).
+    base_hits = _find_columns_in_order(main_l, variants, allowed=numeric_cols)
+    alias_hits = (
+        _find_columns_in_order(main_l, list(aliases), allowed=numeric_cols) if not base_hits else []
+    )
+    measured = base_hits or alias_hits
+    # "how many homeGoals where ..." / "how many goals where ..." sums the named
+    # numeric measure(s) instead of counting rows.
+    if agg is None and count_intent and not rate_intent and measured:
         agg = "sum"
-    stat_col = _find_column(main_l, variants, allowed=numeric_cols) if agg in _STAT_AGGS else None
+    stat_cols = measured if agg in _STAT_AGGS else []
+    if agg in _STAT_AGGS and agg != "sum":
+        stat_cols = stat_cols[:1]
 
     target_task = info["task"] if info else None
     positive = str(info["classes"][-1]) if info and info["task"] == "classification" and info["classes"] else None
@@ -820,7 +1118,9 @@ def _filter_answer(
     # Natural defaults when the question names the target but no operation:
     # "price where location = X" -> average price; "churn where contract = X" -> churn rate.
     if agg is None and not rate_intent and info is not None:
-        target_mentioned = _find_column(main_l, variants, allowed={info["name"]}) is not None
+        target_mentioned = (
+            _find_column(main_l, list(variants) + list(aliases), allowed={info["name"]}) is not None
+        )
         if target_mentioned and target_task == "regression":
             agg = "mean"
         elif target_mentioned and target_task == "classification":
@@ -830,14 +1130,20 @@ def _filter_answer(
     table_frame: pd.DataFrame | None = None
     is_preview = False
 
-    if agg in _STAT_AGGS and stat_col is not None and not (target_task == "classification" and rate_intent):
-        values = pd.to_numeric(subset[stat_col], errors="coerce").dropna()
+    if agg in _STAT_AGGS and stat_cols and not (target_task == "classification" and rate_intent):
+        if len(stat_cols) == 1:
+            values = pd.to_numeric(subset[stat_cols[0]], errors="coerce").dropna()
+        else:
+            values = pd.concat(
+                [pd.to_numeric(subset[col], errors="coerce").dropna() for col in stat_cols]
+            )
+        label = " + ".join(f"`{col}`" for col in stat_cols)
         if len(values) == 0:
-            lines.append(f"`{stat_col}` has no numeric values in the matching rows.")
+            lines.append(f"{label} has no numeric values in the matching rows.")
         else:
             stat = float(getattr(values, agg)())
             lines.append(
-                f"{_AGG_LABELS[agg]} `{stat_col}` for the **{matched:,}** matching rows "
+                f"{_AGG_LABELS[agg]} {label} for the **{matched:,}** matching rows "
                 f"(out of {total:,}): **{_num(stat)}** — from {len(values):,} non-missing values."
             )
     elif target_task == "classification" and info is not None and positive is not None and (
@@ -881,12 +1187,13 @@ def _filter_answer(
                 f"{_AGG_LABELS[agg]} `{info['name']}` for the **{matched:,}** matching rows "
                 f"(out of {total:,}): **{_num(stat)}** — from {len(values):,} non-missing values."
             )
-    elif stat_col is not None and agg in _STAT_AGGS:
-        values = pd.to_numeric(subset[stat_col], errors="coerce").dropna()
+    elif stat_cols and agg in _STAT_AGGS:
+        values = pd.concat([pd.to_numeric(subset[col], errors="coerce").dropna() for col in stat_cols])
+        label = " + ".join(f"`{col}`" for col in stat_cols)
         if len(values):
             stat = float(getattr(values, agg)())
             lines.append(
-                f"{_AGG_LABELS[agg]} `{stat_col}` for the **{matched:,}** matching rows "
+                f"{_AGG_LABELS[agg]} {label} for the **{matched:,}** matching rows "
                 f"(out of {total:,}): **{_num(stat)}**."
             )
 
@@ -950,11 +1257,15 @@ def _detect_group_column(
         return target_group_hits[0]
 
     # No "by/per/..." marker: questions like "which location has the highest average price?"
-    # or "which contract_type has the lowest churn rate?" still ask for a grouped comparison.
-    # The target itself is excluded here so "what is the churn rate?" is not treated as a group-by.
-    fallback_allowed = allowed - {target_cat} if target_cat else allowed
-    for match in re.finditer(r"\b(?:which|what)\s+", question, flags=re.I):
-        col = _find_column(question[match.end():], variants, allowed=fallback_allowed)
+    # or "which species has the highest average petal length?" still ask for a grouped
+    # comparison. "What is/are ...?" and "what percentage ...?" are statistics/distribution
+    # questions, not "which <group> ..." comparisons.
+    for match in re.finditer(
+        r"\b(?:which|what)\s+(?!(?:is|are|was|were|does|do|did|has|have|the|a|an|percentage|share|proportion|number|fraction)\b)",
+        question,
+        flags=re.I,
+    ):
+        col = _find_column(question[match.end():], variants, allowed=allowed)
         if col is not None:
             return col
     return None
@@ -1126,6 +1437,32 @@ def _stat_answer(question: str, data: pd.DataFrame, col: str, agg: str) -> QAAns
         f"(min {_num(values.min())}, max {_num(values.max())})."
     )
     return QAAnswer(question=question, answer=text, kind="stat", rows_matched=len(values))
+
+
+def _boolean_flag_answer(question: str, data: pd.DataFrame, col: str, ql: str) -> QAAnswer | None:
+    """Answer "how many orders were shipped?" for a Yes/No or True/False column."""
+    if _m(ql, r"\b(unique|distinct|different|missing|null|empty)\b"):
+        return None
+    values = data[col].dropna().astype(str).str.strip()
+    lowered = {value.lower(): value for value in values.unique()}
+    if len(lowered) != 2:
+        return None
+    truthy_key = next((key for key in ("yes", "true", "1") if key in lowered), None)
+    falsy_key = next((key for key in ("no", "false", "0") if key in lowered), None)
+    if truthy_key is None or falsy_key is None:
+        return None
+    hit = int((values.str.lower() == truthy_key).sum())
+    valid = int(len(values))
+    share = 100.0 * hit / valid if valid else 0.0
+    return QAAnswer(
+        question=question,
+        answer=(
+            f"**{hit:,}** of {valid:,} rows ({share:.1f}%) have `{col}` = `{lowered[truthy_key]}` "
+            f"({valid - hit:,} have `{lowered[falsy_key]}`)."
+        ),
+        kind="overview",
+        rows_matched=hit,
+    )
 
 
 def _counts_answer(question: str, data: pd.DataFrame, col: str) -> QAAnswer:
@@ -1473,6 +1810,22 @@ def _rules_answer(
     ql = q.lower()
     columns = set(map(str, data.columns))
     numeric_cols = {c.name for c in profile.columns if c.role == "numeric"} & columns
+    # Short measure aliases ("price" -> unitPrice, "goals" -> homeGoals/awayGoals)
+    # so ordinary questions can name numeric columns without exact headers.
+    base_variants = variants
+    # Words that appear in category values stay available as filter values, not aliases.
+    value_words: set[str] = set()
+    for col_profile in profile.columns:
+        if col_profile.role in ("numeric", "datetime", "text", "id") or col_profile.name not in data.columns:
+            continue
+        series = data[col_profile.name].dropna().astype(str).str.strip()
+        if series.nunique() > 150:
+            continue
+        for value in series.unique():
+            value_words.update(word for word in _norm(value).split() if len(word) >= 3)
+    aliases = _measure_aliases(sorted(columns), numeric_cols, value_words)
+    flag_aliases = _flag_aliases(sorted(columns), data, profile, value_words)
+    variants = list(base_variants) + list(aliases) + flag_aliases
 
     # 1. Data quality / structure questions
     if _m(ql, r"\b(missing|nulls?|null|empty|blank|nan|duplicat\w*|quality|dirty|wrong|issues?|problems?)\b"):
@@ -1528,9 +1881,22 @@ def _rules_answer(
             r"\b(distribut\w*|breakdown|split|balance|imbalanced?|percent\w*|share|proportion|"
             r"how many|count|value counts?|overall)\b",
         )
+        # An overall distribution must not silently ignore a category value in the
+        # question ("what percentage of Two year customers churn?"); class values
+        # of the target itself ("what percentage of species is setosa?") are fine.
+        value_filters = (
+            [
+                (phrase, cols)
+                for phrase, cols in _value_matches(q, data, profile, base_variants, numeric_cols)
+                if any(col != info["name"] for col in cols)
+            ]
+            if mentions_target and not clause_present
+            else []
+        )
         if (
             mentions_target
             and not clause_present
+            and not value_filters
             and group_col is None
             and (rate_words or (dist_words and not agg_words))
         ):
@@ -1556,7 +1922,7 @@ def _rules_answer(
     if conditions:
         # "average monthly_charges in la-liga where churn = Yes" -> add the
         # value mentioned outside the filter clause.
-        implicit = _value_matches(main, data, profile, variants, numeric_cols)
+        implicit = _value_matches(main, data, profile, base_variants, numeric_cols)
         if implicit:
             phrase, value_cols = implicit[0]
             used_cols = {cond.column for cond in conditions}
@@ -1566,13 +1932,17 @@ def _rules_answer(
                 actual = _actual_category_value(data, col, phrase)
                 conditions.append(Condition(col, "=", actual))
                 used_cols.add(col)
-        filtered = _filter_answer(q, data, profile, conditions, main, info, variants)
+        filtered = _filter_answer(
+            q, data, profile, conditions, main, info, base_variants, aliases=aliases
+        )
         if filtered is not None:
             return filtered
 
-    # 5b. Aggregate / count / list filtered by a category value mentioned without "where":
+    # 5b. Aggregate / count / list / rate filtered by category values mentioned without "where":
     #     "How many home goals does la-liga have?", "how many matches did Real Madrid play?"
-    implicit_answer = _implicit_value_answer(q, data, profile, variants, numeric_cols)
+    implicit_answer = _implicit_value_answer(
+        q, data, profile, base_variants, numeric_cols, aliases=aliases, group_col=group_col, info=info
+    )
     if implicit_answer is not None:
         return implicit_answer
 
@@ -1588,7 +1958,15 @@ def _rules_answer(
     if agg in _STAT_AGGS:
         col = _find_column(q, variants, allowed=numeric_cols)
         if col is None and info is not None and info["task"] == "regression" and info["name"] in numeric_cols:
-            col = info["name"]
+            # Only fall back to the target for overall statistics; when the question
+            # names a category value ("total revenue for north") an unfiltered
+            # overall number would be misleading.
+            has_value_filter = any(
+                any(name != info["name"] for name in cols)
+                for _, cols in _value_matches(q, data, profile, base_variants, numeric_cols)
+            )
+            if not has_value_filter:
+                col = info["name"]
         if col is not None:
             return _stat_answer(q, data, col, agg)
 
@@ -1602,6 +1980,9 @@ def _rules_answer(
             )
         col = _find_column(q, variants)
         if col is not None:
+            flag_answer = _boolean_flag_answer(q, data, col, ql)
+            if flag_answer is not None:
+                return flag_answer
             non_null = int(data[col].notna().sum())
             distinct = int(data[col].nunique(dropna=True))
             if _m(ql, r"\b(unique|distinct|different)\b"):

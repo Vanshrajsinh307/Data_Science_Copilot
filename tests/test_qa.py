@@ -411,6 +411,175 @@ def _bundle_house():
 
 
 # ---------------------------------------------------------------------------
+# Data-agnostic rules: unrelated datasets with neutral column names
+# ---------------------------------------------------------------------------
+
+def _generic_bundle(key: str, frame: pd.DataFrame, target: str) -> tuple[pd.DataFrame, object]:
+    if key not in _CACHE:
+        _CACHE[key] = (frame, analyze_dataframe(frame, target=target))
+    return _CACHE[key]
+
+
+def _inventory_frame() -> pd.DataFrame:
+    rows = [
+        ("north", "tools", 2, 10.0, "Yes"),
+        ("north", "paint", 5, 4.0, "No"),
+        ("north", "tools", 1, 20.0, "Yes"),
+        ("south", "tools", 7, 10.0, "No"),
+        ("south", "paint", 3, 4.0, "Yes"),
+        ("east", "paint", 4, 4.0, "No"),
+        ("east", "tools", 6, 15.0, "Yes"),
+        ("west", "garden", 2, 25.0, "No"),
+    ]
+    frame = pd.DataFrame(rows, columns=["region", "category", "units", "unitPrice", "expedited"])
+    frame["orderValue"] = frame["units"] * frame["unitPrice"]
+    return frame
+
+
+def _inventory_bundle():
+    return _generic_bundle("inventory", _inventory_frame(), "category")
+
+
+def _weather_frame() -> pd.DataFrame:
+    rows = [
+        ("Paris", "winter", 12.0, 4.0, "rain"),
+        ("Paris", "summer", 3.0, 24.0, "sunny"),
+        ("Paris", "summer", 5.0, 26.0, "cloudy"),
+        ("Tokyo", "summer", 9.0, 30.0, "rain"),
+        ("Tokyo", "winter", 1.0, 8.0, "sunny"),
+        ("London", "summer", 7.0, 18.0, "rain"),
+        ("London", "winter", 11.0, 5.0, "cloudy"),
+        ("Delhi", "summer", 2.0, 34.0, "sunny"),
+    ]
+    return pd.DataFrame(rows, columns=["city", "season", "rainfallMm", "tempC", "condition"])
+
+
+def _weather_bundle():
+    return _generic_bundle("weather", _weather_frame(), "condition")
+
+
+def _membership_frame() -> pd.DataFrame:
+    rows = [
+        ("Plus", "north", 30, "Yes"),
+        ("Plus", "north", 40, "No"),
+        ("Plus", "south", 35, "Yes"),
+        ("Plus", "south", 50, "Yes"),
+        ("Basic", "north", 10, "No"),
+        ("Basic", "south", 15, "No"),
+        ("Basic", "north", 12, "Yes"),
+        ("Basic", "south", 7, "No"),
+        ("Basic", "south", 9, "No"),
+        ("Pro", "north", 80, "Yes"),
+        ("Pro", "south", 90, "Yes"),
+        ("Pro", "south", 70, "No"),
+        ("Plus", "north", 45, "No"),
+        ("Plus", "south", 55, "Yes"),
+    ]
+    return pd.DataFrame(rows, columns=["plan", "region", "monthlyFee", "renewed"])
+
+
+def _membership_bundle():
+    return _generic_bundle("membership", _membership_frame(), "renewed")
+
+
+def test_inventory_value_filters_count_sum_and_listing() -> None:
+    count = _ask(_inventory_bundle(), "how many orders from north?")
+    assert count.kind == "filter" and count.rows_matched == 3
+    assert "`region` = 'north'" in count.answer
+
+    total = _ask(_inventory_bundle(), "total units in north")
+    assert total.kind == "filter" and total.rows_matched == 3
+    assert "`units`" in total.answer and "**8.000**" in total.answer
+
+    value = _ask(_inventory_bundle(), "total order value for north")
+    assert "`orderValue`" in value.answer and "**60.000**" in value.answer
+
+    listing = _ask(_inventory_bundle(), "show north orders")
+    assert listing.kind == "list" and listing.rows_matched == 3
+    assert all(row["region"] == "north" for row in listing.table or [])
+
+
+def test_longer_column_name_wins_over_shorter_one_inside_it() -> None:
+    # "unit price" names unitPrice; the "units" column must not be added via "unit".
+    answer = _ask(_inventory_bundle(), "average unit price for north")
+    assert answer.kind == "filter" and answer.rows_matched == 3
+    assert "`unitPrice`" in answer.answer and "`units`" not in answer.answer
+    assert "**11.333**" in answer.answer
+
+
+def test_yes_no_column_question_counts_flag_rows() -> None:
+    answer = _ask(_inventory_bundle(), "how many orders were expedited?")
+    assert answer.kind == "overview" and answer.rows_matched == 4
+    assert "`expedited` = `Yes`" in answer.answer and "50.0%" in answer.answer
+
+    churn_frame, _ = _bundle_churn()
+    seniors = int((churn_frame["is_senior"] == "Yes").sum())
+    senior = _ask(_bundle_churn(), "how many customers are senior?")
+    assert senior.rows_matched == seniors
+    assert "`is_senior` = `Yes`" in senior.answer
+
+    house_frame, _ = _bundle_house()
+    garages = int((house_frame["has_garage"] == "Yes").sum())
+    garage = _ask(_bundle_house(), "how many houses have a garage?")
+    assert garage.rows_matched == garages
+    assert "`has_garage` = `Yes`" in garage.answer
+
+
+def test_camelcase_measures_and_boolean_values_on_weather_data() -> None:
+    rain = _ask(_weather_bundle(), "total rainfall for Paris")
+    assert rain.kind == "filter" and rain.rows_matched == 3
+    assert "`rainfallMm`" in rain.answer and "**20.000**" in rain.answer
+
+    temp = _ask(_weather_bundle(), "average temp in summer")
+    assert temp.kind == "filter" and temp.rows_matched == 5
+    assert "`tempC`" in temp.answer and "**26.400**" in temp.answer
+
+    count = _ask(_weather_bundle(), "how many days in Paris?")
+    assert count.rows_matched == 3
+
+    # Values from two different columns are combined with AND.
+    sunny = _ask(_weather_bundle(), "show sunny days in Tokyo")
+    assert sunny.kind == "list" and sunny.rows_matched == 1
+    assert "`city` = 'Tokyo'" in sunny.answer and "`condition` = 'sunny'" in sunny.answer
+
+    grouped = _ask(_weather_bundle(), "which season has the highest average temp?")
+    assert grouped.kind == "group" and grouped.table
+    assert grouped.table[0]["season"] == "summer"
+    assert abs(float(grouped.table[0]["mean tempC"]) - 26.4) < 0.01
+
+
+def test_category_values_in_questions_are_not_stolen_by_measure_aliases() -> None:
+    # "monthlyFee" must not claim "month" or the "Month-to-month" contract value.
+    month = _ask(_bundle_churn(), "churn rate in Month-to-month")
+    assert month.kind == "filter" and month.rows_matched == 345
+    assert "43.5%" in month.answer
+
+    # "pDraw" must not claim the result value "draw".
+    draw = _ask(_football_bundle(), "how many matches ended in a draw?")
+    assert draw.kind == "filter" and draw.rows_matched == 3
+    assert "`result` = 'draw'" in draw.answer
+
+
+def test_implicit_value_rate_questions() -> None:
+    plus = _ask(_membership_bundle(), "what percentage of Plus customers renewed?")
+    assert plus.kind == "filter" and plus.rows_matched == 6
+    assert "**66.7%**" in plus.answer and "`renewed` = `Yes`" in plus.answer
+
+    basic = _ask(_membership_bundle(), "what is the renewal rate for Basic?")
+    assert basic.kind == "filter" and basic.rows_matched == 5
+    assert "**20.0%**" in basic.answer
+
+    combined = _ask(_membership_bundle(), "how many Plus customers in north?")
+    assert combined.kind == "filter" and combined.rows_matched == 3
+    assert "`plan` = 'Plus'" in combined.answer and "`region` = 'north'" in combined.answer
+
+    # A class value of the target still produces the overall distribution.
+    overall = _ask(_membership_bundle(), "what percentage of renewed is Yes?")
+    assert overall.kind == "target" and overall.rows_matched == 14
+    assert "50.0%" in overall.answer
+
+
+# ---------------------------------------------------------------------------
 # Generative layer (LLM writes code, DataPilot runs it locally)
 # ---------------------------------------------------------------------------
 
