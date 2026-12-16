@@ -89,7 +89,31 @@ $env:DATAPILOT_LLM_MODEL   = "<your-model>"
 streamlit run app.py
 ```
 
-- Keys are read from the environment at runtime and are never written to the repo, the results JSON or the report. `.streamlit/secrets.toml` is git-ignored.
+### OpenRouter example
+
+OpenRouter is an OpenAI-compatible provider, so set the base URL explicitly. The model slug comes from OpenRouter's model list:
+
+| Model on OpenRouter | Slug to use | Notes |
+| --- | --- | --- |
+| Nemotron 3.5 Lightning (free) | `nvidia/nemotron-3.5-lightning:free` | no credits needed; subject to free-tier rate limits |
+| Nemotron 3.5 Lightning (paid) | `nvidia/nemotron-3.5-lightning` | requires OpenRouter credits |
+
+```powershell
+$env:DATAPILOT_LLM_BASE_URL = "https://openrouter.ai/api/v1"
+$env:DATAPILOT_LLM_MODEL    = "nvidia/nemotron-3.5-lightning:free"
+$env:DATAPILOT_LLM_API_KEY  = "<your-openrouter-key>"
+.\.venv\Scripts\streamlit.exe run app.py
+```
+
+To check the connection before opening the app (same terminal, variables already set):
+
+```powershell
+.\.venv\Scripts\python.exe scripts\check_llm.py
+```
+
+It prints `SUCCESS` with the generated headline, or `FALLBACK` with the provider's reason (wrong key, unknown model, rate limit, …).
+
+- Keys are read from the environment at runtime and are never written to the repo, the results JSON or the report. `.streamlit/secrets.toml` is git-ignored. `OPENAI_API_KEY` and `OPENROUTER_API_KEY` are accepted as fallbacks for `DATAPILOT_LLM_API_KEY`.
 - Without these variables, the checkbox in the sidebar is disabled and the deterministic template report is used.
 - If the LLM call fails (bad key, timeout, malformed answer), DataPilot falls back to the template report and adds a warning saying why. It never loses your analysis.
 - The LLM only rewrites the facts DataPilot computed; it is instructed not to invent numbers. As with any LLM output, read it critically.

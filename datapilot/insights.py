@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -67,7 +68,12 @@ def llm_config_from_env() -> LLMConfig | None:
     Any OpenAI-compatible chat-completions endpoint works. When nothing is
     configured the app simply uses the deterministic template report.
     """
-    api_key = (os.environ.get(_LLM_API_KEY_ENV) or os.environ.get("OPENAI_API_KEY") or "").strip()
+    api_key = (
+        os.environ.get(_LLM_API_KEY_ENV)
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("OPENROUTER_API_KEY")
+        or ""
+    ).strip()
     model = (os.environ.get(_LLM_MODEL_ENV) or "").strip()
     base_url = (os.environ.get(_LLM_BASE_URL_ENV) or "https://api.openai.com/v1").strip()
     if not api_key or not model:
@@ -466,9 +472,27 @@ def _call_llm(config: LLMConfig, facts: dict[str, Any]) -> Report:
         },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=config.timeout) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    content = payload["choices"][0]["message"]["content"]
+    try:
+        with urllib.request.urlopen(request, timeout=config.timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        # Surface the provider's own error message (e.g. bad key, unknown model)
+        # without ever including the request's Authorization header.
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:200]
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code}: {detail}") from None
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"could not reach the LLM endpoint ({exc.reason})") from None
+
+    try:
+        content = payload["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("the LLM response did not contain a message") from None
+    if not isinstance(content, str):
+        raise RuntimeError("the LLM response content was not text")
     parsed = _parse_json_object(content)
 
     def _string_list(value: Any, limit: int) -> list[str]:
@@ -510,7 +534,7 @@ def generate_report(
         facts = _llm_facts(profile, task, modeling, modeling_error, template)
         report = _call_llm(llm, facts)
     except Exception as exc:  # noqa: BLE001 - never let the optional layer break analysis
-        reason = str(exc)[:120] if str(exc) else exc.__class__.__name__
+        reason = str(exc)[:200] if str(exc) else exc.__class__.__name__
         template.warnings.append(
             f"LLM report unavailable ({reason}); showing the deterministic template report instead."
         )
