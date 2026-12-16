@@ -1,0 +1,9 @@
+[project]
+name = "datapilot"
+version = "0.1.0"
+description = "An AI data science copilot that profiles any CSV, picks an ML task, trains baseline models, and writes a plain-English report."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
